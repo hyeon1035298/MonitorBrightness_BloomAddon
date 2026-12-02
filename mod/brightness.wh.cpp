@@ -2348,6 +2348,9 @@ std::map<std::wstring, int> g_dimFrom;
 uint64_t g_backUntil = 0;  // GetTickCount64 until which monitors not back yet are read each second
 bool g_backRead = false;   // a read was asked for and has not arrived
 constexpr uint64_t kBackMs = 30000;
+// The dim waits for a fresh read: a level set on the monitor's own buttons or by another program
+// since the last read would otherwise be lost, the dim going back to the older one.
+bool g_dimOnRead = false;
 
 bool DisplayRequired() {
     EXECUTION_STATE state = 0;
@@ -2432,6 +2435,11 @@ void BackFromDim(uint64_t readAt) {
     SetIdleInterval();
 }
 
+bool IdleLongEnough(const LASTINPUTINFO& input) {
+    return g_prefs.idleOn && GetTickCount() - input.dwTime >= DWORD(g_prefs.idleMinutes) * 60000 &&
+           !DisplayRequired();
+}
+
 void IdleTick() {
     LASTINPUTINFO input{sizeof(input)};
     if (!GetLastInputInfo(&input)) return;
@@ -2453,11 +2461,20 @@ void IdleTick() {
         SaveDim();
         SetIdleInterval();
     }
-    if (!g_prefs.idleOn || GetTickCount() - input.dwTime < DWORD(g_prefs.idleMinutes) * 60000 || DisplayRequired())
-        return;
+    if (!IdleLongEnough(input)) return;
+    g_dimOnRead = true;
+    RequestScan();
+}
+
+// The read asked for by IdleTick arrived: dim from the levels the monitors have now.
+void DimAfterRead() {
+    if (!std::exchange(g_dimOnRead, false) || g_dimmed || !g_dimFrom.empty()) return;
+    LASTINPUTINFO input{sizeof(input)};
+    if (!GetLastInputInfo(&input) || !IdleLongEnough(input)) return;
     for (auto& m : g_mons) {
         if (!Shown(m) || m.value <= g_prefs.idleLevel) continue;
         g_dimFrom[m.id] = m.value;
+        Wh_Log(L"dim %s from %d", m.name.c_str(), m.value);
         SetValue(m, g_prefs.idleLevel);
     }
     if (g_dimFrom.empty()) return;
@@ -2466,7 +2483,6 @@ void IdleTick() {
     Wh_Log(L"dimmed after %u s idle", (GetTickCount() - input.dwTime) / 1000);
     SaveDim();
     SetIdleInterval();
-    PaintWidgets();
 }
 
 // ============================================================================
@@ -3088,6 +3104,7 @@ void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
     if (named) SavePrefs();
     Wh_Log(L"%d monitors", int(g_mons.size()));
     BackFromDim(readAt);
+    DimAfterRead();
     PaintWidgets(true);
     RefreshMain();
 }
