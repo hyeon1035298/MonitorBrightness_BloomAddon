@@ -129,9 +129,15 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     return out;
 }
 
-// The add-on's data folder, which Bloom also writes values.json into.
+// The add-on's data folder, which Bloom also writes values.json into. The shell is asked
+// for the folder above it once (it does not move while explorer runs); an answer that
+// failed is not kept. From any thread.
 std::wstring DataDir() {
-    return KnownFolder(FOLDERID_LocalAppData) + L"\\Bloom\\addons\\brightness";
+    static std::mutex lock;
+    static std::wstring local;
+    std::lock_guard guard(lock);
+    if (local.empty()) local = KnownFolder(FOLDERID_LocalAppData);
+    return local + L"\\Bloom\\addons\\brightness";
 }
 
 HINSTANCE ModuleInstance() {
@@ -1254,7 +1260,13 @@ winrt::Windows::UI::Text::FontWeight Weight(int weight) {
 struct InkBox {
     double left, top, right, bottom, baseline;
 };
+// The widget shows few texts (a number, in one of two sizes), so each is measured once and
+// kept by text and size; a measuring that failed is not kept. Taskbar thread.
+constexpr size_t kInkKept = 256;
 std::optional<InkBox> MeasureInk(const std::wstring& s, double size) {
+    static std::map<std::pair<std::wstring, double>, InkBox> kept;
+    std::pair<std::wstring, double> key{s, size};
+    if (auto it = kept.find(key); it != kept.end()) return it->second;
     winrt::com_ptr<IDWriteFactory> factory;
     winrt::com_ptr<IDWriteTextFormat> format;
     winrt::com_ptr<IDWriteTextLayout> layout;
@@ -1269,7 +1281,10 @@ std::optional<InkBox> MeasureInk(const std::wstring& s, double size) {
         FAILED(factory->CreateTextLayout(s.c_str(), UINT32(s.size()), format.get(), 0, 0, layout.put())) ||
         FAILED(layout->GetOverhangMetrics(&o)) || FAILED(layout->GetLineMetrics(&line, 1, &lines)) || !lines)
         return std::nullopt;
-    return InkBox{-o.left, -o.top - line.baseline, o.right, o.bottom - line.baseline, line.baseline};
+    InkBox box{-o.left, -o.top - line.baseline, o.right, o.bottom - line.baseline, line.baseline};
+    if (kept.size() >= kInkKept) kept.clear();
+    kept.emplace(std::move(key), box);
+    return box;
 }
 
 // Puts a TextBlock on its Canvas with the ink of its text, not its line box, centred on
@@ -1363,6 +1378,8 @@ struct Widget {
     MonIcon icon;
     int shown = -2;
     const Palette* palette = nullptr;
+    double scale = 0;  // the pixel grid the number was placed on
+    std::wstring tip;  // the tooltip and name as last set
     bool hover = false, fitted = false;
     bool column = false;  // fitted to a tray that is a column
     int wheel = 0;  // part of a notch not yet used
@@ -1508,21 +1525,48 @@ std::wstring Tip() {
     return std::wstring(T(L"밝기", L"Brightness")) + L"\n" + tip;
 }
 
+// The pixel grid the widget is on: PlaceInk puts the number on whole pixels of it.
+double GridOf(const Widget& w) {
+    auto root = w.root.XamlRoot();
+    return root ? root.RasterizationScale() : 0;
+}
+
+// The tooltip and the name read out, set only when their text changed.
+void ShowTip(Widget& w) {
+    std::wstring tip = Tip();
+    if (tip == w.tip) return;
+    wuxc::ToolTipService::SetToolTip(w.root, box_value(tip));
+    wux::Automation::AutomationProperties::SetName(w.root, tip);
+    w.tip = std::move(tip);
+}
+
 void PaintWidget(Widget& w, bool force) {
     const Palette& c = PaletteFor(w.root);
     int number = PillNumber();
     if (!force && w.shown == number && w.palette == &c) return;
     w.shown = number;
     w.palette = &c;
+    w.scale = GridOf(w);
     w.icon.Paint(number, c);
     w.root.Background(Brush(w.hover ? TrayHover(w.root) : 0));
-    std::wstring tip = Tip();
-    wuxc::ToolTipService::SetToolTip(w.root, box_value(tip));
-    wux::Automation::AutomationProperties::SetName(w.root, tip);
+    ShowTip(w);
 }
 
 void PaintWidgets(bool force) {
     for (auto& w : g_widgets) PaintWidget(*w, force);
+}
+
+// The mouse came over the widget or left it. Only the fill behind the icon changes, and the
+// tooltip when another monitor's number did; the icon is drawn again only if what it shows
+// (the number, the palette, the pixel grid) is no longer what was drawn.
+void HoverWidget(Widget& w, bool hover) {
+    w.hover = hover;
+    if (w.shown != PillNumber() || w.palette != &PaletteFor(w.root) || w.scale != GridOf(w)) {
+        PaintWidget(w, true);
+        return;
+    }
+    w.root.Background(Brush(hover ? TrayHover(w.root) : 0));
+    ShowTip(w);
 }
 
 std::unique_ptr<Widget> BuildWidget(HWND taskbar) {
@@ -1540,14 +1584,8 @@ std::unique_ptr<Widget> BuildWidget(HWND taskbar) {
     w->icon.canvas.VerticalAlignment(wux::VerticalAlignment::Center);
     w->root.Children().Append(w->icon.canvas);
     Widget* raw = w.get();
-    w->entered = w->root.PointerEntered(winrt::auto_revoke, [raw](auto&&, auto&&) {
-        raw->hover = true;
-        PaintWidget(*raw, true);
-    });
-    w->exited = w->root.PointerExited(winrt::auto_revoke, [raw](auto&&, auto&&) {
-        raw->hover = false;
-        PaintWidget(*raw, true);
-    });
+    w->entered = w->root.PointerEntered(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, true); });
+    w->exited = w->root.PointerExited(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, false); });
     w->tapped = w->root.Tapped(winrt::auto_revoke, [raw](auto&&, wux::Input::TappedRoutedEventArgs const& args) {
         args.Handled(true);
         TogglePanel(*raw);
@@ -2351,6 +2389,15 @@ constexpr uint64_t kBackMs = 30000;
 // The dim waits for a fresh read: a level set on the monitor's own buttons or by another program
 // since the last read would otherwise be lost, the dim going back to the older one.
 bool g_dimOnRead = false;
+// A read that found nothing to dim is not asked for again half a minute later: while the
+// last input stays the one it was for, the monitors are read again after kNoDimFirstMs and
+// from then on every kNoDimLaterMs, which still finds a level raised meanwhile on a
+// monitor's own buttons or by another program. Any other read that shows a monitor above
+// the level, and preferences changed under us, end the wait (OnMonitors, PollPrefs).
+bool g_noDim = false;
+DWORD g_noDimInputAt = 0;   // GetLastInputInfo's time that read was for
+uint64_t g_noDimUntil = 0;  // GetTickCount64 of the next read
+constexpr uint64_t kNoDimFirstMs = 5 * 60000, kNoDimLaterMs = 15 * 60000;
 
 bool DisplayRequired() {
     EXECUTION_STATE state = 0;
@@ -2462,8 +2509,15 @@ void IdleTick() {
         SetIdleInterval();
     }
     if (!IdleLongEnough(input)) return;
+    // Read for this stretch away already, with nothing to dim: not again until it is due.
+    if (g_noDim && input.dwTime == g_noDimInputAt && GetTickCount64() < g_noDimUntil) return;
     g_dimOnRead = true;
     RequestScan();
+}
+
+// A read, asked for by anyone, shows a monitor the dim would lower.
+bool AnythingToDim() {
+    return std::ranges::any_of(g_mons, [](auto& m) { return Shown(m) && m.value > g_prefs.idleLevel; });
 }
 
 // The read asked for by IdleTick arrived: dim from the levels the monitors have now.
@@ -2471,13 +2525,28 @@ void DimAfterRead() {
     if (!std::exchange(g_dimOnRead, false) || g_dimmed || !g_dimFrom.empty()) return;
     LASTINPUTINFO input{sizeof(input)};
     if (!GetLastInputInfo(&input) || !IdleLongEnough(input)) return;
+    bool allOk = true;
     for (auto& m : g_mons) {
+        if (!PrefOf(m.id).hidden && !m.ok) allOk = false;
         if (!Shown(m) || m.value <= g_prefs.idleLevel) continue;
         g_dimFrom[m.id] = m.value;
         Wh_Log(L"dim %s from %d", m.name.c_str(), m.value);
         SetValue(m, g_prefs.idleLevel);
     }
-    if (g_dimFrom.empty()) return;
+    if (g_dimFrom.empty()) {
+        if (!allOk) {
+            g_noDim = false;
+            return;
+        }
+        // Nothing above the level. The first such read of a stretch away waits the shorter
+        // time, each one after it the longer.
+        bool again = g_noDim && g_noDimInputAt == input.dwTime;
+        g_noDim = true;
+        g_noDimInputAt = input.dwTime;
+        g_noDimUntil = GetTickCount64() + (again ? kNoDimLaterMs : kNoDimFirstMs);
+        return;
+    }
+    g_noDim = false;
     g_dimmed = true;
     g_dimInputAt = input.dwTime;
     Wh_Log(L"dimmed after %u s idle", (GetTickCount() - input.dwTime) / 1000);
@@ -3104,6 +3173,7 @@ void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
     if (named) SavePrefs();
     Wh_Log(L"%d monitors", int(g_mons.size()));
     BackFromDim(readAt);
+    if (g_noDim && AnythingToDim()) g_noDim = false;  // a monitor came, or was turned up
     DimAfterRead();
     PaintWidgets(true);
     RefreshMain();
@@ -3124,10 +3194,99 @@ void PollPrefs() {
     Wh_Log(L"prefs.json changed; read again");
     LoadPrefs();
     for (auto& m : g_mons) m.value = FromHw(m, m.hw);
+    g_noDim = false;  // the level, the ranges or what is shown may differ now
     if (!g_recording) RegisterKeys();
     SetIdleInterval();
     PaintWidgets(true);
     if (g_panel && !g_recording) ShowPage(g_panel->page);
+}
+
+// ---- watching prefs.json --------------------------------------------------------
+// prefs.json is looked at when the data folder tells of a change in it, not each second: a
+// thread of its own waits on the folder and posts PollPrefs to the taskbar thread, which
+// goes by the file's time as before. g_prefsTimer stays as a slow second look, for a folder
+// that cannot be watched and a change the watch did not tell of.
+
+HANDLE g_watchThread, g_watchStop;  // the thread, and the event that ends it
+std::atomic<bool> g_prefsPosted;    // a PollPrefs is on its way to the taskbar thread
+
+// A write comes as several changes (a temporary file, then its rename): the file is read
+// once the folder has been quiet this long, or has not been for kWatchBusyMs. Without the
+// folder there is nothing to wait on, so it is looked for again every kWatchRetryMs, which
+// finds a new one as soon as the look each second did.
+constexpr DWORD kWatchSettleMs = 250, kWatchBusyMs = 2000, kWatchRetryMs = 1000;
+constexpr auto kPrefsFallback = std::chrono::seconds(60);
+
+void PostPollPrefs() {
+    if (g_prefsPosted.exchange(true)) return;
+    bool posted = Post([] {
+        g_prefsPosted = false;
+        PollPrefs();
+    });
+    if (!posted) g_prefsPosted = false;
+}
+
+DWORD WINAPI WatchMain(void*) {
+    const std::wstring dir = DataDir();
+    HANDLE change = INVALID_HANDLE_VALUE;
+    for (;;) {
+        if (change == INVALID_HANDLE_VALUE) {
+            change = FindFirstChangeNotificationW(
+                dir.c_str(), FALSE,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+            // What was written before the watch began.
+            if (change != INVALID_HANDLE_VALUE) PostPollPrefs();
+        }
+        bool watching = change != INVALID_HANDLE_VALUE;
+        HANDLE handles[] = {g_watchStop, change};
+        DWORD got = WaitForMultipleObjects(watching ? 2 : 1, handles, FALSE, watching ? INFINITE : kWatchRetryMs);
+        if (got == WAIT_TIMEOUT) continue;  // no folder yet
+        if (got != WAIT_OBJECT_0 + 1) break;  // asked to stop, or the wait failed
+        // The watch is set again before the file is read, so a change made while it is read
+        // tells of itself.
+        bool stop = false;
+        for (uint64_t since = GetTickCount64();;) {
+            if (!FindNextChangeNotification(change)) {
+                FindCloseChangeNotification(change);  // the folder went: look for it again
+                change = INVALID_HANDLE_VALUE;
+                break;
+            }
+            if (GetTickCount64() - since >= kWatchBusyMs) break;
+            if (WaitForSingleObject(g_watchStop, kWatchSettleMs) != WAIT_TIMEOUT) {
+                stop = true;
+                break;
+            }
+            if (WaitForSingleObject(change, 0) != WAIT_OBJECT_0) break;  // quiet since
+        }
+        if (stop) break;
+        PostPollPrefs();
+    }
+    if (change != INVALID_HANDLE_VALUE) FindCloseChangeNotification(change);
+    return 0;
+}
+
+// On the taskbar thread, once it can be posted to. False when nothing watches: the file is
+// then looked at each second, as it was before there was a watch.
+bool StartWatch() {
+    if (g_watchThread) return true;
+    g_watchStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_watchStop) g_watchThread = CreateThread(nullptr, 0, WatchMain, nullptr, 0, nullptr);
+    if (!g_watchThread) Wh_Log(L"prefs.json not watched: %u", GetLastError());
+    return g_watchThread != nullptr;
+}
+
+// Before the mod's code goes: the thread only ever waits, so it ends at once.
+void StopWatch() {
+    if (g_watchThread) {
+        SetEvent(g_watchStop);
+        if (WaitForSingleObject(g_watchThread, 5000) == WAIT_TIMEOUT) Wh_Log(L"prefs watch still busy");
+        CloseHandle(g_watchThread);
+        g_watchThread = nullptr;
+    }
+    if (g_watchStop) {
+        CloseHandle(g_watchStop);
+        g_watchStop = nullptr;
+    }
 }
 
 void Start() {
@@ -3151,7 +3310,7 @@ void Start() {
     });
     SetIdleInterval();
     g_prefsTimer = g_queue.CreateTimer();
-    g_prefsTimer.Interval(std::chrono::seconds(1));
+    g_prefsTimer.Interval(StartWatch() ? kPrefsFallback : std::chrono::seconds(1));
     g_prefsTick = g_prefsTimer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { PollPrefs(); });
     g_prefsTimer.Start();
 }
@@ -3206,6 +3365,7 @@ void Wh_ModBeforeUninit() {
             Wh_Log(L"dimmed monitors not restored before unloading");
     }
     g_unloading = true;
+    StopWatch();  // before Stop lets the queue it posts to go
     RunOn(PrimaryTaskbar(), Stop);
     if (g_subclassed) {
         WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_subclassed, TaskbarSubclass);
