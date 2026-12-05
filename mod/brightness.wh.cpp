@@ -482,26 +482,35 @@ struct DewInk {
     uint32_t off, knob, knobShade;          // a switch while off, its knob, the shade under the knob
     uint32_t kbd, line;                     // a key cap; the line between a module's rows
     uint32_t fillTop, fillBottom;           // on an accent fill: the light along its top, the shade along its bottom
+    uint32_t castWide, castFoot;            // the window's shadows: the wide one under it, the short one at its foot
     uint32_t sel = 0, onAccent = 0;         // from the accent (ShadeDew): a chosen control's fill, a glyph on the accent
+    uint32_t knobOn = 0;                    // from the accent (ShadeDew): the knob of a switch that is on
 };
 DewInk kDewInkDark{.edge = 0x8C040408, .rimTop = 0x3DFFFFFF, .rimMid = 0x12FFFFFF, .rimEnd = 0x0AFFFFFF,
                    .mod = 0x12FFFFFF, .lit = 0x1CFFFFFF, .ctl = 0x1FFFFFFF, .ctlHover = 0x2BFFFFFF,
                    .ctlRing = 0, .field = 0x1FFFFFFF, .wash = 0x1FFFFFFF, .well = 0x1AFFFFFF,
                    .wellTop = 0x3D040408, .seg = 0x12FFFFFF, .segOn = 0x30FFFFFF, .off = 0x33FFFFFF,
                    .knob = 0xFFF4F4F5, .knobShade = 0x4D040408, .kbd = 0x1AFFFFFF, .line = 0x12FFFFFF,
-                   .fillTop = 0x2EFFFFFF, .fillBottom = 0x1F040408};
+                   .fillTop = 0x2EFFFFFF, .fillBottom = 0x1F040408, .castWide = 0x80060414, .castFoot = 0x4D060414};
 DewInk kDewInkLight{.edge = 0x21111111, .rimTop = 0xF0F8F8F8, .rimMid = 0x80F8F8F8, .rimEnd = 0x4DF8F8F8,
                     .mod = 0x94FAFAFA, .lit = 0xE6FAFAFA, .ctl = 0xD1FAFAFA, .ctlHover = 0xF2FAFAFA,
                     .ctlRing = 0x17111111, .field = 0x11111111, .wash = 0x12111111, .well = 0x17111111,
                     .wellTop = 0x17040408, .seg = 0x11111111, .segOn = 0xFFFAFAFA, .off = 0x26111111,
                     .knob = 0xFFFAFAFA, .knobShade = 0x4D040408, .kbd = 0x12111111, .line = 0x0F111111,
-                    .fillTop = 0x33FAFAFA, .fillBottom = 0x1A040408};
+                    .fillTop = 0x33FAFAFA, .fillBottom = 0x1A040408, .castWide = 0x3828183C, .castFoot = 0x1F28183C};
 
 // The default palettes with 이슬's frost and its quieter greys.
 Palette kDewDark{0xFF18181B, kDewGlassDark, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFCDCDD5,
                  0xFFBDBDC7, 0x00FFFFFF, bloom::kDefaultAccent.dark, 0.72, 0.85, &kDewInkDark};
 Palette kDewLight{0xFFF4F4F5, kDewGlassLight, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46,
                   0xFF4C4C55, 0x00111111, bloom::kDefaultAccent.light, 0.74, 0.9, &kDewInkLight};
+
+// The knob of a switch that is on: the light knob, or where the accent is too close to it to
+// show it (gray, a pale colour of one's own: under kSelStandOut) the glyph ink on the accent,
+// as Bloom's own switch does.
+uint32_t KnobOn(const DewInk& d, uint32_t accent) {
+    return Contrast(d.knob, accent) >= kSelStandOut ? d.knob : d.onAccent;
+}
 
 // 이슬's colours that come from the accent. The chosen fill is shaded from the light theme's
 // accent in both themes, as Bloom's is, so the dark theme's paler accent does not change it.
@@ -510,6 +519,8 @@ void ShadeDew() {
     kDewInkLight.sel = SelectionShade(kDewLight.accent, false);
     kDewInkDark.onAccent = OnAccent(kDewDark.accent);
     kDewInkLight.onAccent = OnAccent(kDewLight.accent);
+    kDewInkDark.knobOn = KnobOn(kDewInkDark, kDewDark.accent);
+    kDewInkLight.knobOn = KnobOn(kDewInkLight, kDewLight.accent);
 }
 
 // Sizes: the window's corner, how far a module sits in from its edge (so the module's corner
@@ -517,6 +528,17 @@ void ShadeDew() {
 // the thick slider.
 constexpr double kDewWindow = 16, kDewGap = 4, kDewModule = kDewWindow - kDewGap, kDewKey = 6, kDewCapsuleMax = 36,
                  kDewFat = 24;
+
+// The window's shadows, as Bloom's own 이슬 windows cast theirs: how far down each lies and how
+// far it fades out from there (twice a Gaussian's deviation, as a box-shadow counts it).
+struct DewCast {
+    double down, blur;
+};
+constexpr DewCast kDewWide{28, 70}, kDewFoot{2, 8};
+// How far the shadows' window reaches past the glass, in the wide one's blurs. At one blur the
+// wide shadow still darkens white by about 3 levels, a straight cut that shows; here it is
+// under half a level.
+constexpr double kDewReach = 1.35;
 
 // The corner of a control `height` tall: `def` in the default style; in 이슬 a capsule up to
 // kDewCapsuleMax and a module's corner above it.
@@ -2259,7 +2281,8 @@ Segment MakeSegment(std::initializer_list<std::wstring> names, int on, std::func
 
 // ---- the switch: 40 x 22, lit line inside and a lit knob when on ------------------
 
-// 이슬's: a 38 x 22 capsule, the accent while on, with a knob of 18 and a shade under it.
+// 이슬's: a 38 x 22 capsule, the accent while on, with a knob of 18 and a shade under it. On an
+// accent too close to the knob, the knob takes the accent's glyph ink (knobOn).
 wuxc::Border MakeDewSwitch(bool on, std::function<void(bool)> changed) {
     const Palette& c = *g_c;
     auto track = Box(11, 0);
@@ -2270,15 +2293,16 @@ wuxc::Border MakeDewSwitch(bool on, std::function<void(bool)> changed) {
     for (auto* e : {&shade, &knob}) {
         e->Width(18);
         e->Height(18);
-        e->Fill(Brush(e == &knob ? c.dew->knob : c.dew->knobShade));
         canvas.Children().Append(*e);
     }
+    shade.Fill(Brush(c.dew->knobShade));
     wuxc::Canvas::SetTop(shade, 3);
     wuxc::Canvas::SetTop(knob, 2);
     track.Child(canvas);
     auto state = std::make_shared<bool>(on);
     auto paint = [track, shade, knob, state, cp = &c] {
         track.Background(Brush(*state ? cp->accent : cp->dew->off));
+        knob.Fill(Brush(*state ? cp->dew->knobOn : cp->dew->knob));
         for (auto* e : {&shade, &knob}) wuxc::Canvas::SetLeft(*e, *state ? 18 : 2);
     };
     paint();
@@ -3003,6 +3027,213 @@ void DimAfterRead() {
 // The window: the monitors and the settings, as a flyout over the widget
 // ============================================================================
 
+// ---- the window's shadows ----------------------------------------------------------------
+// 이슬's two shadows are drawn in a window of their own that lies around the flyout's: layered,
+// so only the shadows show, and passed through by the mouse, so a press on a shadow reaches
+// what is under it, the taskbar's buttons among them. Room for them inside the flyout would
+// take those presses and could not reach over the taskbar at all. The window stands over the
+// flyout's and is clear where the glass is, so the glass does not blur its own shadows into
+// itself.
+
+// This thread's XAML popup windows: flyouts and tooltips.
+template <class F>
+void EachPopupWindow(F&& each) {
+    EnumThreadWindows(
+        GetCurrentThreadId(),
+        [](HWND window, LPARAM param) -> BOOL {
+            wchar_t name[32];
+            if (GetClassNameW(window, name, ARRAYSIZE(name)) && wcscmp(name, L"Xaml_WindowedPopupClass") == 0)
+                (*static_cast<std::remove_reference_t<F>*>(reinterpret_cast<void*>(param)))(window);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(static_cast<void*>(&each)));
+}
+
+// The flyout's own window: the popup window as large as its content.
+HWND PopupWindowOf(const wux::FrameworkElement& content) {
+    double scale = 1;
+    try {
+        if (auto root = content.XamlRoot()) scale = root.RasterizationScale();
+    } catch (...) {
+    }
+    LONG width = std::lround(content.ActualWidth() * scale), height = std::lround(content.ActualHeight() * scale);
+    HWND found = nullptr;
+    EachPopupWindow([&](HWND window) {
+        RECT r;
+        if (IsWindowVisible(window) && GetWindowRect(window, &r) && std::abs(r.right - r.left - width) <= 2 &&
+            std::abs(r.bottom - r.top - height) <= 2)
+            found = window;
+    });
+    return found;
+}
+
+void CALLBACK ShadeMoved(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+
+struct DewShade {
+    HWND window = nullptr, popup = nullptr;  // the shadows' window, and the flyout's, which it follows
+    const DewInk* ink = nullptr;
+    RECT drawn{};      // the flyout's window as the shadows were last laid around it
+    double scale = 1;  // the flyout's pixels to a DIP
+    HWINEVENTHOOK moves = nullptr;
+    // They come in over kFadeMs once the window, which fades in itself, has begun to show:
+    // before that they would stand around nothing.
+    static constexpr double kFadeAfterMs = 110, kFadeMs = 170;
+    BYTE alpha = 0;
+    ULONGLONG shownAt = 0;
+    winrt::Windows::System::DispatcherQueueTimer fade{nullptr};
+    winrt::Windows::System::DispatcherQueueTimer::Tick_revoker fadeTick;
+
+    DewShade() = default;
+    DewShade(const DewShade&) = delete;
+    DewShade& operator=(const DewShade&) = delete;
+    ~DewShade() { Drop(); }
+
+    // Once the flyout holding `bubble` has opened.
+    void Show(const wux::FrameworkElement& bubble, const DewInk& of) {
+        Drop();
+        popup = PopupWindowOf(bubble);
+        if (!popup) {
+            Wh_Log(L"no flyout window to lay the shadows around");
+            return;
+        }
+        window =
+            CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                            L"STATIC", nullptr, WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, nullptr, nullptr);
+        if (!window) {
+            Wh_Log(L"no shadow window: %u", GetLastError());
+            return;
+        }
+        ink = &of;
+        RECT r;
+        if (GetWindowRect(popup, &r) && bubble.ActualWidth() > 0) scale = (r.right - r.left) / bubble.ActualWidth();
+        moves = SetWinEventHook(EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, ShadeMoved,
+                                GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+        shownAt = GetTickCount64();
+        if (auto queue = g_queue) {
+            fade = queue.CreateTimer();
+            fade.Interval(std::chrono::milliseconds(16));
+            fadeTick = fade.Tick(winrt::auto_revoke, [this](auto&&, auto&&) { Fade(); });
+            fade.Start();
+        } else {
+            alpha = 255;
+        }
+        Follow();
+    }
+
+    // The flyout's window moved, changed size or went.
+    void Follow() {
+        if (!window) return;
+        RECT r;
+        if (!IsWindowVisible(popup) || !GetWindowRect(popup, &r)) {
+            ShowWindow(window, SW_HIDE);
+            drawn = {};
+            return;
+        }
+        if (EqualRect(&r, &drawn)) return;
+        Draw(r);
+        drawn = r;
+    }
+
+    void Drop() {
+        if (fade) fade.Stop();
+        fadeTick.revoke();
+        fade = nullptr;
+        if (moves) UnhookWinEvent(moves);
+        if (window) DestroyWindow(window);
+        moves = nullptr;
+        window = popup = nullptr;
+        drawn = {};
+        alpha = 0;
+    }
+
+private:
+    void Fade() {
+        double done = std::clamp((double(GetTickCount64() - shownAt) - kFadeAfterMs) / kFadeMs, 0.0, 1.0);
+        alpha = BYTE(255 * done * done * (3 - 2 * done) + 0.5);
+        if (window) {
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
+            UpdateLayeredWindow(window, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &blend, ULW_ALPHA);
+        }
+        if (done >= 1 && fade) fade.Stop();
+    }
+
+    // Both shadows of a window at `r` on the screen, where the glass lies a DIP inside the
+    // dark line. A shadow is the glass's shape blurred: the wide one's corners are lost in its
+    // blur, so it is the box's two blurred edges multiplied; the short one keeps the corners,
+    // as the blur of the distance to the rounded box.
+    void Draw(const RECT& r) {
+        LONG width = r.right - r.left, height = r.bottom - r.top;
+        // Their reach on each side: kDewReach of the wide one's blur, and no further than the
+        // monitor's edge, so they do not lie on the next monitor.
+        double reach = kDewWide.blur * kDewReach;
+        RECT room{std::lround(reach * scale), std::lround((reach - kDewWide.down) * scale), std::lround(reach * scale),
+                  std::lround((reach + kDewWide.down) * scale)};
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi)) {
+            room.left = std::clamp(r.left - mi.rcMonitor.left, 0L, room.left);
+            room.top = std::clamp(r.top - mi.rcMonitor.top, 0L, room.top);
+            room.right = std::clamp(mi.rcMonitor.right - r.right, 0L, room.right);
+            room.bottom = std::clamp(mi.rcMonitor.bottom - r.bottom, 0L, room.bottom);
+        }
+        SIZE size{width + room.left + room.right, height + room.top + room.bottom};
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
+        void* memory = nullptr;
+        HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &memory, nullptr, 0);
+        if (!bitmap) return;
+        auto* bits = static_cast<uint32_t*>(memory);
+
+        // The glass in the bitmap, as its middle, its half size less the corner, and the corner.
+        double cx = room.left + width / 2.0, cy = room.top + height / 2.0, corner = kDewWindow * scale;
+        double hx = width / 2.0 - scale - corner, hy = height / 2.0 - scale - corner;
+        // How far a point is outside the glass moved `down`; negative inside it.
+        auto outside = [&](double x, double y, double down) {
+            double qx = std::abs(x - cx) - hx, qy = std::abs(y - cy - down) - hy;
+            return std::hypot(std::max(qx, 0.0), std::max(qy, 0.0)) + std::min(std::max(qx, qy), 0.0) - corner;
+        };
+        // What a blur that fades over `blur` leaves of a shape `beyond` its edge.
+        auto left = [](double beyond, double blur) {
+            return 0.5 * std::erfc(beyond / (blur / 2 * 1.4142135623730951));
+        };
+        double wideBlur = kDewWide.blur * scale, footBlur = kDewFoot.blur * scale;
+        std::vector<double> across(size.cx), along(size.cy);
+        for (LONG x = 0; x < size.cx; x++)
+            across[x] = left(std::abs(x + 0.5 - cx) - hx - corner, wideBlur) -
+                        left(std::abs(x + 0.5 - cx) + hx + corner, wideBlur);
+        for (LONG y = 0; y < size.cy; y++) {
+            double from = y + 0.5 - cy - kDewWide.down * scale;
+            along[y] = left(std::abs(from) - hy - corner, wideBlur) - left(std::abs(from) + hy + corner, wideBlur);
+        }
+        double wideAlpha = (ink->castWide >> 24) / 255.0, footAlpha = (ink->castFoot >> 24) / 255.0;
+        double red = (ink->castWide >> 16 & 0xFF), green = (ink->castWide >> 8 & 0xFF), blue = (ink->castWide & 0xFF);
+        for (LONG y = 0; y < size.cy; y++) {
+            for (LONG x = 0; x < size.cx; x++) {
+                double clear = std::clamp(outside(x + 0.5, y + 0.5, 0) + 0.5, 0.0, 1.0);  // 0 on the glass
+                uint32_t pixel = 0;
+                if (clear > 0) {
+                    double wide = wideAlpha * across[x] * along[y];
+                    double foot = footAlpha * left(outside(x + 0.5, y + 0.5, kDewFoot.down * scale), footBlur);
+                    double a = (1 - (1 - wide) * (1 - foot)) * clear;
+                    pixel = uint32_t(a * 255 + 0.5) << 24 | uint32_t(a * red + 0.5) << 16 |
+                            uint32_t(a * green + 0.5) << 8 | uint32_t(a * blue + 0.5);
+                }
+                bits[y * size.cx + x] = pixel;
+            }
+        }
+
+        HDC dc = CreateCompatibleDC(nullptr);
+        HGDIOBJ old = SelectObject(dc, bitmap);
+        POINT at{r.left - room.left, r.top - room.top}, source{};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
+        UpdateLayeredWindow(window, nullptr, &at, &size, dc, &source, 0, &blend, ULW_ALPHA);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        DeleteObject(bitmap);
+        if (!IsWindowVisible(window))
+            SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+};
+
 enum class Page { kMain, kSettings, kConfirmOff };
 
 struct PanelState {
@@ -3017,9 +3248,15 @@ struct PanelState {
     std::wstring offId;                // the monitor the confirm page turns off; empty = every screen
     // Revoked before Hide: Closed comes after it, by when an unload may have freed the handler.
     wuxc::Primitives::FlyoutBase::Opened_revoker opened;
+    wuxc::Primitives::FlyoutBase::Closing_revoker closing;
     wuxc::Primitives::FlyoutBase::Closed_revoker closed;
+    DewShade shade;  // 이슬's shadows, while the flyout is open
 };
 std::unique_ptr<PanelState> g_panel;
+
+void CALLBACK ShadeMoved(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG, DWORD, DWORD) {
+    if (object == OBJID_WINDOW && g_panel && window == g_panel->shade.popup) g_panel->shade.Follow();
+}
 uint64_t g_panelClosedAt = 0;
 
 void ShowPage(Page page);
@@ -3488,22 +3725,16 @@ void ShowPage(Page page) {
 
 // A popup window draws the desktop behind it only once DWM lets it.
 void AllowHostBackdrop() {
-    EnumThreadWindows(
-        GetCurrentThreadId(),
-        [](HWND window, LPARAM) -> BOOL {
-            wchar_t name[32];
-            if (GetClassNameW(window, name, ARRAYSIZE(name)) && wcscmp(name, L"Xaml_WindowedPopupClass") == 0) {
-                BOOL allow = TRUE;
-                DwmSetWindowAttribute(window, 17 /* DWMWA_USE_HOSTBACKDROPBRUSH */, &allow, sizeof(allow));
-            }
-            return TRUE;
-        },
-        0);
+    EachPopupWindow([](HWND window) {
+        BOOL allow = TRUE;
+        DwmSetWindowAttribute(window, 17 /* DWMWA_USE_HOSTBACKDROPBRUSH */, &allow, sizeof(allow));
+    });
 }
 
-// The flyout's own presenter shows nothing: the bubble inside draws the glass. 이슬's window
-// has a deep, soft shadow, which is the flyout's own, cast by a presenter of the window's shape
-// and deepened once the flyout is open (PanelOpened).
+// The flyout's own presenter shows nothing: the bubble inside draws the glass. Its shadow
+// stays off in both styles: the flyout's own is far shallower than Bloom's 이슬 windows cast,
+// and every showing of a flyout that casts one leaves handles of the compositor behind in the
+// process. 이슬's shadows are DewShade's.
 wux::Style BarePresenter(const Palette& c) {
     double corner = c.dew ? kDewWindow + 1 : 0;
     wux::Style style{winrt::xaml_typename<wuxc::FlyoutPresenter>()};
@@ -3515,7 +3746,7 @@ wux::Style BarePresenter(const Palette& c) {
     set(wuxc::Control::BackgroundProperty(), Brush(0));
     set(wuxc::Control::BorderThicknessProperty(), XamlBox(wux::Thickness{}));
     set(wuxc::Control::CornerRadiusProperty(), XamlBox(wux::CornerRadius{corner, corner, corner, corner}));
-    set(wuxc::FlyoutPresenter::IsDefaultShadowEnabledProperty(), box_value(c.dew != nullptr));
+    set(wuxc::FlyoutPresenter::IsDefaultShadowEnabledProperty(), box_value(false));
     set(wux::FrameworkElement::MinWidthProperty(), box_value(0.0));
     set(wux::FrameworkElement::MinHeightProperty(), box_value(0.0));
     set(wux::FrameworkElement::MaxWidthProperty(), box_value(10000.0));
@@ -3568,23 +3799,11 @@ void BuildBubble() {
     p.bubble.RequestedTheme(IsLight(c) ? wux::ElementTheme::Light : wux::ElementTheme::Dark);
 }
 
-// How far 이슬's window stands off the screen: twice a flyout's own 32, so the shadow the
-// flyout casts under it is deep and soft (about 95 px down from the window, 60 beside it).
-constexpr float kDewLift = 64;
-
-// The flyout has opened: its popup window may draw the desktop behind it, and 이슬's presenter
-// is lifted to kDewLift. The flyout sets its own height as it opens, so this comes after.
+// The flyout has opened: its popup window may draw the desktop behind it, and 이슬's shadows
+// are laid around that window.
 void PanelOpened() {
     AllowHostBackdrop();
-    if (!g_panel || !g_panel->c->dew) return;
-    try {
-        for (auto e = Parent(g_panel->bubble); e; e = Parent(e))
-            if (auto presenter = e.try_as<wuxc::FlyoutPresenter>()) {
-                presenter.Translation({0, 0, kDewLift});
-                break;
-            }
-    } catch (...) {
-    }
+    if (g_panel && g_panel->c->dew) g_panel->shade.Show(g_panel->bubble, *g_panel->c->dew);
 }
 
 void ClosePanel() {
@@ -3598,7 +3817,9 @@ void ClosePanel() {
     HoldTaskbar(nullptr);
     ReleaseHandlers();
     panel->opened.revoke();
+    panel->closing.revoke();
     panel->closed.revoke();
+    panel->shade.Drop();
     try {
         if (panel->flyout) panel->flyout.Hide();
     } catch (...) {
@@ -3635,6 +3856,10 @@ void TogglePanel(Widget& w) {
     p.flyout.ShouldConstrainToRootBounds(false);
     p.flyout.ShowMode(wuxc::Primitives::FlyoutShowMode::Standard);
     p.opened = p.flyout.Opened(winrt::auto_revoke, [](auto&&, auto&&) { PanelOpened(); });
+    // The shadows go as the window starts to: Closed comes only once it has faded out.
+    p.closing = p.flyout.Closing(winrt::auto_revoke, [](wf::IInspectable const& sender, auto&&) {
+        if (g_panel && g_panel->flyout == sender.try_as<wuxc::Flyout>()) g_panel->shade.Drop();
+    });
     p.closed = p.flyout.Closed(winrt::auto_revoke, [](wf::IInspectable const& sender, auto&&) {
         if (g_panel && g_panel->flyout == sender.try_as<wuxc::Flyout>()) {
             g_panel.reset();
@@ -3705,6 +3930,7 @@ void Tick() {
     if (g_unloading) return;
     RefreshAccentLook();
     PlaceWidgets();
+    if (g_panel) g_panel->shade.Follow();
 }
 
 // prefs.json changed under us (Bloom's settings page): load it and redo what depends on it.
