@@ -78,6 +78,7 @@ slow monitor never holds up the taskbar.
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Text.h>
+#include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
@@ -335,16 +336,167 @@ MonPref& EditPref(const std::wstring& id) {
 // Look: light or dark and glass, as Bloom hands them to its add-ons
 // ============================================================================
 
-// Bloom's design tokens: zinc greys, one ink whose alpha makes every overlay,
-// and Bloom's rose as the accent (dark #FF7A9E, light #E04E78).
+// Bloom's design tokens: zinc greys and one ink whose alpha makes every overlay. The
+// accent is the one picked in Bloom (ReadAccent), rose until it is read.
 struct Palette {
     uint32_t win, pop, btn, btnHover, fg, muted, faint, ink, accent;
     double tintOpacity, tintLuminosity;
 };
-constexpr Palette kDark{0xFF18181B, 0xFF27272A, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFA1A1AA,
+Palette kDark{0xFF18181B, 0xFF27272A, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFA1A1AA,
                         0x99ECEDEE, 0x00FFFFFF, 0xFFFF7A9E, 0.75, 0.85};
-constexpr Palette kLight{0xFFF4F4F5, 0xFFFAFAFA, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46,
+Palette kLight{0xFFF4F4F5, 0xFFFAFAFA, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46,
                          0xFF52525B, 0x00111111, 0xFFE04E78, 0.75, 0.9};
+
+// ---- the accent ---------------------------------------------------------------
+// Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
+// "accentCustom" #RRGGBB, the light theme's colour) and does not hand it to add-ons, so
+// it is read from there, with Bloom's own pairs. Without Bloom's settings the Windows
+// accent is used.
+
+struct AccentPair {
+    uint32_t dark, light;
+    bool operator==(const AccentPair&) const = default;
+};
+
+// HSL, as Bloom lifts a typed colour for the dark theme.
+void ToHsl(uint32_t argb, double& h, double& s, double& l) {
+    double r = BYTE(argb >> 16) / 255.0, g = BYTE(argb >> 8) / 255.0, b = BYTE(argb) / 255.0;
+    double hi = std::max({r, g, b}), lo = std::min({r, g, b}), d = hi - lo;
+    l = (hi + lo) / 2;
+    s = d == 0 ? 0 : d / (1 - std::fabs(2 * l - 1));
+    h = d == 0 ? 0 : hi == r ? 60 * std::fmod((g - b) / d + 6, 6) : hi == g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
+}
+
+uint32_t FromHsl(double h, double s, double l) {
+    double c = (1 - std::fabs(2 * l - 1)) * s, x = c * (1 - std::fabs(std::fmod(h / 60, 2) - 1)), m = l - c / 2;
+    double r = 0, g = 0, b = 0;
+    int k = int(h / 60) % 6;
+    if (k == 0) r = c, g = x;
+    else if (k == 1) r = x, g = c;
+    else if (k == 2) g = c, b = x;
+    else if (k == 3) g = x, b = c;
+    else if (k == 4) r = x, b = c;
+    else r = c, b = x;
+    auto byte = [&](double v) { return uint32_t(std::lround(std::clamp(v + m, 0.0, 1.0) * 255)); };
+    return 0xFF000000u | byte(r) << 16 | byte(g) << 8 | byte(b);
+}
+
+std::optional<AccentPair> BloomAccent(const std::wstring& key, const std::wstring& custom) {
+    struct Preset {
+        PCWSTR key;
+        AccentPair pair;
+    };
+    static constexpr Preset kPresets[] = {
+        {L"rose", {0xFFFF7A9E, 0xFFE04E78}},      {L"lavender", {0xFFB49CFF, 0xFF7B5BDB}},
+        {L"sky", {0xFF72B6FF, 0xFF2F72D6}},       {L"mint", {0xFF5ED3AE, 0xFF168F6C}},
+        {L"tangerine", {0xFFFF9B5E, 0xFFD9652A}}, {L"lemon", {0xFFEDC94F, 0xFFA87C00}},
+        {L"gray", {0xFFE4E4E4, 0xFF2E2E2E}},
+    };
+    if (key == L"custom") {
+        std::wstring t = custom;
+        if (!t.empty() && t[0] == L'#') t.erase(0, 1);
+        if (t.size() != 6 || t.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos) return std::nullopt;
+        uint32_t light = 0xFF000000u | uint32_t(wcstoul(t.c_str(), nullptr, 16));
+        double h, s, l;
+        ToHsl(light, h, s, l);
+        return AccentPair{FromHsl(h, s, std::max(l, std::min(0.86, l + 0.18))), light};
+    }
+    for (auto& p : kPresets)
+        if (key == p.key) return p.pair;
+    return std::nullopt;
+}
+
+// The shell is asked for the folder once (it does not move while explorer runs); an answer
+// that failed is not kept. Taskbar thread.
+std::wstring BloomSettingsPath() {
+    static std::wstring roaming;
+    if (roaming.empty()) roaming = KnownFolder(FOLDERID_RoamingAppData);
+    return roaming + L"\\Bloom\\settings.json";
+}
+
+std::optional<AccentPair> AskWindowsAccent() {
+    try {
+        winrt::Windows::UI::ViewManagement::UISettings ui;
+        auto argb = [](winrt::Windows::UI::Color c) { return uint32_t(c.A) << 24 | c.R << 16 | c.G << 8 | c.B; };
+        return AccentPair{argb(ui.GetColorValue(winrt::Windows::UI::ViewManagement::UIColorType::AccentLight2)),
+                          argb(ui.GetColorValue(winrt::Windows::UI::ViewManagement::UIColorType::AccentDark1))};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+// The shades Windows keeps of its accent, as a stamp of it: they change when the accent does.
+struct AccentStamp {
+    BYTE bytes[64];
+    DWORD size = 0;  // 0: not there to read
+    bool operator==(const AccentStamp& o) const { return size == o.size && memcmp(bytes, o.bytes, size) == 0; }
+};
+
+AccentStamp ReadAccentStamp() {
+    AccentStamp stamp;
+    DWORD size = sizeof(stamp.bytes);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+                     L"AccentPalette", RRF_RT_REG_BINARY, nullptr, stamp.bytes, &size) == ERROR_SUCCESS)
+        stamp.size = size;
+    return stamp;
+}
+
+// How long an answer of Windows' stands while its stamp stays the same: with the stamp there
+// to read this only catches a change the stamp would not show, without it this is all that
+// asks again.
+constexpr uint64_t kWindowsAccentMs = 10 * 60 * 1000, kWindowsAccentBlindMs = 30 * 1000;
+
+// The Windows accent, for when Bloom's settings are not there; that is looked at every few
+// seconds (Tick). Asking Windows makes a UISettings, a WinRT object, so the answer is kept
+// and asked for again only once the stamp changed or the time above passed; a failed answer
+// is not kept. Taskbar thread.
+AccentPair WindowsAccent() {
+    static std::optional<AccentPair> known;
+    static AccentStamp seen;
+    static uint64_t askedAt = 0;
+    AccentStamp stamp = ReadAccentStamp();
+    uint64_t now = GetTickCount64();
+    if (known && stamp == seen && now - askedAt < (stamp.size ? kWindowsAccentMs : kWindowsAccentBlindMs))
+        return *known;
+    known = AskWindowsAccent();
+    seen = stamp;
+    askedAt = now;
+    return known.value_or(AccentPair{0xFFFF7A9E, 0xFFE04E78});
+}
+
+AccentPair ReadAccent() {
+    if (auto text = ReadText(BloomSettingsPath(), 4 * 1024 * 1024)) {
+        std::wstring s = *text;
+        if (!s.empty() && s[0] == 0xFEFF) s.erase(0, 1);
+        if (auto o = ParseObject(s)) {
+            auto key = std::wstring(o->GetNamedString(L"accent", L"rose"));
+            auto custom = std::wstring(o->GetNamedString(L"accentCustom", L""));
+            return BloomAccent(key, custom).value_or(AccentPair{0xFFFF7A9E, 0xFFE04E78});
+        }
+    }
+    return WindowsAccent();
+}
+
+// Puts the accent into both palettes; true when it changed.
+bool ApplyAccent(const AccentPair& a) {
+    if (kDark.accent == a.dark && kLight.accent == a.light) return false;
+    kDark.accent = a.dark;
+    kLight.accent = a.light;
+    return true;
+}
+
+// Bloom's settings file is looked at again only when its time changed. While it is not
+// there the accent is Windows', which WindowsAccent keeps between the looks.
+FILETIME g_bloomSettingsTime{};
+bool RefreshAccent() {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    FILETIME t{};
+    if (GetFileAttributesExW(BloomSettingsPath().c_str(), GetFileExInfoStandard, &data)) t = data.ftLastWriteTime;
+    bool there = t.dwLowDateTime || t.dwHighDateTime;
+    if (there && !CompareFileTime(&t, &g_bloomSettingsTime)) return false;
+    g_bloomSettingsTime = t;
+    return ApplyAccent(there ? ReadAccent() : WindowsAccent());
+}
 
 struct Look {
     bool known = false;  // from Bloom; else the taskbar's own theme
@@ -3081,12 +3233,21 @@ void ClosePanel() {
     }
 }
 
+// Bloom's accent may have changed: the widgets and an open window are drawn again with it
+// (the window's brushes are made when its page is built, so the page is built again).
+void RefreshAccentLook() {
+    if (!RefreshAccent()) return;
+    PaintWidgets(true);
+    if (g_panel && !g_recording) ShowPage(g_panel->page);
+}
+
 void TogglePanel(Widget& w) {
     if (g_panel) {
         ClosePanel();
         return;
     }
     if (GetTickCount64() - g_panelClosedAt < 300) return;  // the press that just closed it
+    RefreshAccentLook();
     CloseOtherFlyouts();
     HoldTaskbar(w.taskbar);
     g_panel = std::make_unique<PanelState>();
@@ -3182,8 +3343,11 @@ void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
 winrt::Windows::System::DispatcherQueueTimer g_timer{nullptr}, g_prefsTimer{nullptr};
 winrt::Windows::System::DispatcherQueueTimer::Tick_revoker g_timerTick, g_idleTick, g_prefsTick;
 
+// The accent is looked at here, on the tick that already runs, and when the window opens;
+// a look at an unchanged settings.json is one file-time read.
 void Tick() {
     if (g_unloading) return;
+    RefreshAccentLook();
     PlaceWidgets();
 }
 
@@ -3298,6 +3462,7 @@ void Start() {
     LoadPrefs();
     LoadDim();
     g_look = ReadLook();
+    RefreshAccent();
     CreateFlyoutWindow();
     PlaceWidgets();
     g_timer = g_queue.CreateTimer();
