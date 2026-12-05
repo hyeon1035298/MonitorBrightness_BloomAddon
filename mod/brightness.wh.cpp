@@ -2,7 +2,7 @@
 // @id              brightness
 // @name            Monitor Brightness
 // @description     Monitor brightness next to the taskbar clock: per-monitor sliders, hotkeys, dimming when idle
-// @version         0.2.0
+// @version         0.3.0
 // @author          Hyeon
 // @include         explorer.exe
 // @architecture    x86-64
@@ -41,6 +41,11 @@ slow monitor never holds up the taskbar.
   - glass: true
     $name: 유리 효과
     $description: 끄면 창이 블러 없이 테마 색으로 칠해집니다
+  - uiStyle: default
+    $name: 스타일
+    $options:
+    - default: 기본
+    - dew: 이슬
   $name: 모양
 */
 // ==/WindhawkModSettings==
@@ -65,6 +70,7 @@ slow monitor never holds up the taskbar.
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <string>
@@ -333,19 +339,188 @@ MonPref& EditPref(const std::wstring& id) {
 }
 
 // ============================================================================
-// Look: light or dark and glass, as Bloom hands them to its add-ons
+// Look: light or dark, glass and style, as Bloom hands them to its add-ons
 // ============================================================================
+
+struct DewInk;
 
 // Bloom's design tokens: zinc greys and one ink whose alpha makes every overlay. The
 // accent is the one picked in Bloom (ReadAccent), rose until it is read.
 struct Palette {
     uint32_t win, pop, btn, btnHover, fg, muted, faint, ink, accent;
     double tintOpacity, tintLuminosity;
+    DewInk* dew = nullptr;  // 이슬's own colours; none in the default style
 };
 Palette kDark{0xFF18181B, 0xFF27272A, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFA1A1AA,
                         0x99ECEDEE, 0x00FFFFFF, 0xFFFF7A9E, 0.75, 0.85};
 Palette kLight{0xFFF4F4F5, 0xFFFAFAFA, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46,
                          0xFF52525B, 0x00111111, 0xFFE04E78, 0.75, 0.9};
+
+// ---- 이슬 (Dew) ------------------------------------------------------------------
+// Bloom's other style. The window keeps its parts and their places and is drawn another
+// way: frosted glass with a dark line round it and a light just inside its edge, modules
+// that rise from the glass by a lighter fill and a light along their top, controls up to
+// kDewCapsuleMax tall as capsules, and a thick slider whose fill carries its glyph. The
+// accent stays the one picked in Bloom.
+
+constexpr uint32_t kOffWhite = 0xFFFAFAFA;  // the glyph or words on a chosen fill, in both themes
+
+// OKLCH: lightness (0-1), chroma and hue (degrees) in a space where equal steps look
+// equal, so a colour darkened here keeps the hue it is seen as.
+struct Oklch {
+    double l, c, h;
+};
+
+Oklch ToOklch(uint32_t argb) {
+    auto linear = [](BYTE v) {
+        double x = v / 255.0;
+        return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+    };
+    double r = linear(BYTE(argb >> 16)), g = linear(BYTE(argb >> 8)), b = linear(BYTE(argb));
+    double l = std::cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    double m = std::cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    double s = std::cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    double a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    double bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+    double hue = std::atan2(bb, a) * 180 / std::numbers::pi;
+    return {0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, std::sqrt(a * a + bb * bb), hue < 0 ? hue + 360 : hue};
+}
+
+// The linear sRGB of `o`; false where sRGB cannot show it.
+bool OklchFits(const Oklch& o, double rgb[3]) {
+    double rad = o.h * std::numbers::pi / 180, a = o.c * std::cos(rad), b = o.c * std::sin(rad);
+    auto cube = [](double v) { return v * v * v; };
+    double l = cube(o.l + 0.3963377774 * a + 0.2158037573 * b);
+    double m = cube(o.l - 0.1055613458 * a - 0.0638541728 * b);
+    double s = cube(o.l - 0.0894841775 * a - 1.2914855480 * b);
+    rgb[0] = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    rgb[1] = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    rgb[2] = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    constexpr double kSlack = 1e-6;  // the matrices' rounding
+    return std::all_of(rgb, rgb + 3, [](double v) { return v >= -kSlack && v <= 1 + kSlack; });
+}
+
+// The sRGB colour of `o`. Where its chroma is past what sRGB shows at that lightness, the
+// most chroma sRGB can show there (hue and lightness kept), found by halving.
+uint32_t FromOklch(Oklch o) {
+    double rgb[3];
+    if (!OklchFits(o, rgb)) {
+        double lo = 0, hi = o.c;
+        for (int i = 0; i < 20; i++) {
+            o.c = (lo + hi) / 2;
+            (OklchFits(o, rgb) ? lo : hi) = o.c;
+        }
+        o.c = lo;
+        OklchFits(o, rgb);
+    }
+    auto byte = [](double linear) {
+        double x = std::clamp(linear, 0.0, 1.0);
+        return uint32_t(std::nearbyint((x <= 0.0031308 ? 12.92 * x : 1.055 * std::pow(x, 1 / 2.4) - 0.055) * 255));
+    };
+    return 0xFF000000u | byte(rgb[0]) << 16 | byte(rgb[1]) << 8 | byte(rgb[2]);
+}
+
+// WCAG contrast of two colours, 1 to 21.
+double Contrast(uint32_t a, uint32_t b) {
+    auto luminance = [](uint32_t argb) {
+        auto linear = [](BYTE v) {
+            double x = v / 255.0;
+            return x <= 0.03928 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linear(BYTE(argb >> 16)) + 0.7152 * linear(BYTE(argb >> 8)) + 0.0722 * linear(BYTE(argb));
+    };
+    double x = luminance(a), y = luminance(b);
+    return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
+}
+
+// The frost: the glass's tint, and the window's fill without glass.
+constexpr uint32_t kDewGlassDark = 0xFF202025, kDewGlassLight = 0xFFF2F2F6;
+
+// The fill of a chosen control, by Bloom's own steps (its Accents.SelectionShade): the
+// accent darkened a step of OKLCH lightness at a time along its own hue until off-white on
+// it reaches kSelContrast; one dark enough stays as it is. In the dark theme a shade that
+// would melt into the glass (under kSelStandOut against it) is lifted the same way for as
+// long as off-white still reads on it.
+constexpr double kSelContrast = 4.5, kSelStandOut = 1.4, kShadeStep = 0.01;
+
+uint32_t SelectionShade(uint32_t accent, bool dark) {
+    uint32_t c = accent | 0xFF000000u;
+    if (Contrast(c, kOffWhite) < kSelContrast) {
+        Oklch o = ToOklch(c);
+        for (int k = 1; o.l - k * kShadeStep > 0; k++) {
+            c = FromOklch({o.l - k * kShadeStep, o.c, o.h});
+            if (Contrast(c, kOffWhite) >= kSelContrast) break;
+        }
+    }
+    if (!dark || Contrast(c, kDewGlassDark) >= kSelStandOut) return c;
+    Oklch o = ToOklch(c);
+    for (int k = 1; o.l + k * kShadeStep < 1; k++) {
+        uint32_t lighter = FromOklch({o.l + k * kShadeStep, o.c, o.h});
+        if (Contrast(lighter, kOffWhite) < kSelContrast) break;
+        c = lighter;
+    }
+    return c;
+}
+
+// The glyph on an accent fill, which keeps the accent as it is: off-white where that stands
+// out (3:1, a mark and not words), else a dark tone of the accent's own hue.
+uint32_t OnAccent(uint32_t accent) {
+    if (Contrast(kOffWhite, accent) >= 3) return kOffWhite;
+    Oklch o = ToOklch(accent);
+    return FromOklch({0.28, std::min(o.c, 0.09), o.h});
+}
+
+struct DewInk {
+    uint32_t edge, rimTop, rimMid, rimEnd;  // the dark line round the window; the light inside its edge, top to bottom
+    uint32_t mod, lit;                      // a module on the glass; the light along the top of a raised face
+    uint32_t ctl, ctlHover, ctlRing;        // a button, one under the pointer, and the line round it (see Raise)
+    uint32_t field, wash;                   // a field to type or pick in; the wash under the pointer where no face is
+    uint32_t well, wellTop;                 // a thick slider's groove; the shade along a groove's top
+    uint32_t seg, segOn;                    // a segmented choice's groove and its chosen item
+    uint32_t off, knob, knobShade;          // a switch while off, its knob, the shade under the knob
+    uint32_t kbd, line;                     // a key cap; the line between a module's rows
+    uint32_t fillTop, fillBottom;           // on an accent fill: the light along its top, the shade along its bottom
+    uint32_t sel = 0, onAccent = 0;         // from the accent (ShadeDew): a chosen control's fill, a glyph on the accent
+};
+DewInk kDewInkDark{.edge = 0x8C040408, .rimTop = 0x3DFFFFFF, .rimMid = 0x12FFFFFF, .rimEnd = 0x0AFFFFFF,
+                   .mod = 0x12FFFFFF, .lit = 0x1CFFFFFF, .ctl = 0x1FFFFFFF, .ctlHover = 0x2BFFFFFF,
+                   .ctlRing = 0, .field = 0x1FFFFFFF, .wash = 0x1FFFFFFF, .well = 0x1AFFFFFF,
+                   .wellTop = 0x3D040408, .seg = 0x12FFFFFF, .segOn = 0x30FFFFFF, .off = 0x33FFFFFF,
+                   .knob = 0xFFF4F4F5, .knobShade = 0x4D040408, .kbd = 0x1AFFFFFF, .line = 0x12FFFFFF,
+                   .fillTop = 0x2EFFFFFF, .fillBottom = 0x1F040408};
+DewInk kDewInkLight{.edge = 0x21111111, .rimTop = 0xF0F8F8F8, .rimMid = 0x80F8F8F8, .rimEnd = 0x4DF8F8F8,
+                    .mod = 0x94FAFAFA, .lit = 0xE6FAFAFA, .ctl = 0xD1FAFAFA, .ctlHover = 0xF2FAFAFA,
+                    .ctlRing = 0x17111111, .field = 0x11111111, .wash = 0x12111111, .well = 0x17111111,
+                    .wellTop = 0x17040408, .seg = 0x11111111, .segOn = 0xFFFAFAFA, .off = 0x26111111,
+                    .knob = 0xFFFAFAFA, .knobShade = 0x4D040408, .kbd = 0x12111111, .line = 0x0F111111,
+                    .fillTop = 0x33FAFAFA, .fillBottom = 0x1A040408};
+
+// The default palettes with 이슬's frost and its quieter greys.
+Palette kDewDark{0xFF18181B, kDewGlassDark, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFCDCDD5,
+                 0xFFBDBDC7, 0x00FFFFFF, 0xFFFF7A9E, 0.72, 0.85, &kDewInkDark};
+Palette kDewLight{0xFFF4F4F5, kDewGlassLight, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46,
+                  0xFF4C4C55, 0x00111111, 0xFFE04E78, 0.74, 0.9, &kDewInkLight};
+
+// 이슬's colours that come from the accent. The chosen fill is shaded from the light theme's
+// accent in both themes, as Bloom's is, so the dark theme's paler accent does not change it.
+void ShadeDew() {
+    kDewInkDark.sel = SelectionShade(kDewLight.accent, true);
+    kDewInkLight.sel = SelectionShade(kDewLight.accent, false);
+    kDewInkDark.onAccent = OnAccent(kDewDark.accent);
+    kDewInkLight.onAccent = OnAccent(kDewLight.accent);
+}
+
+// Sizes: the window's corner, how far a module sits in from its edge (so the module's corner
+// runs beside the window's), a key cap's corner, the tallest control that is a capsule, and
+// the thick slider.
+constexpr double kDewWindow = 16, kDewGap = 4, kDewModule = kDewWindow - kDewGap, kDewKey = 6, kDewCapsuleMax = 36,
+                 kDewFat = 24;
+
+// The corner of a control `height` tall: `def` in the default style; in 이슬 a capsule up to
+// kDewCapsuleMax and a module's corner above it.
+double Corner(const Palette& c, double def, double height) {
+    return !c.dew ? def : height <= kDewCapsuleMax ? height / 2 : kDewModule;
+}
 
 // ---- the accent ---------------------------------------------------------------
 // Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
@@ -477,12 +652,14 @@ AccentPair ReadAccent() {
     return WindowsAccent();
 }
 
-// Puts the accent into both palettes; true when it changed.
+// Puts the accent into the palettes and works out 이슬's shades of it; true when it changed.
 bool ApplyAccent(const AccentPair& a) {
-    if (kDark.accent == a.dark && kLight.accent == a.light) return false;
-    kDark.accent = a.dark;
-    kLight.accent = a.light;
-    return true;
+    bool same = kDark.accent == a.dark && kLight.accent == a.light;
+    if (same && kDewInkDark.sel) return false;  // shaded already
+    kDark.accent = kDewDark.accent = a.dark;
+    kLight.accent = kDewLight.accent = a.light;
+    ShadeDew();
+    return !same;
 }
 
 // Bloom's settings file is looked at again only when its time changed. While it is not
@@ -502,11 +679,13 @@ struct Look {
     bool known = false;  // from Bloom; else the taskbar's own theme
     bool dark = true;
     bool glass = true;
+    bool dew = false;  // Bloom's style: 이슬, else the default
 };
 Look g_look;
 
-// The add-on's own settings (pill.theme, pill.glass), which Bloom sets to its theme.
-// With "system" the widget follows the taskbar it sits on.
+// The add-on's own settings (pill.theme, pill.glass, pill.uiStyle), which Bloom sets to its
+// own look. With "system" the widget follows the taskbar it sits on. A Bloom from before
+// the styles writes no pill.uiStyle, which reads as the default.
 Look ReadLook() {
     Look look;
     PCWSTR theme = Wh_GetStringSetting(L"pill.theme");
@@ -516,12 +695,20 @@ Look ReadLook() {
     }
     Wh_FreeStringSetting(theme);
     look.glass = Wh_GetIntSetting(L"pill.glass") != 0;
+    PCWSTR style = Wh_GetStringSetting(L"pill.uiStyle");
+    look.dew = style && !wcscmp(style, L"dew");
+    Wh_FreeStringSetting(style);
     return look;
 }
 
 const Palette& PaletteFor(const wux::FrameworkElement& onTaskbar) {
     bool dark = g_look.known ? g_look.dark : !onTaskbar || onTaskbar.ActualTheme() != wux::ElementTheme::Light;
+    if (g_look.dew) return dark ? kDewDark : kDewLight;
     return dark ? kDark : kLight;
+}
+
+bool IsLight(const Palette& c) {
+    return &c == &kLight || &c == &kDewLight;
 }
 
 wuxm::SolidColorBrush Brush(uint32_t argb) {
@@ -1804,7 +1991,9 @@ void PlaceWidgets() {
 // Parts in Bloom's design: buttons, segments, switch, number box, panels, row slider
 // ============================================================================
 
+constexpr double kWidth = 348;
 constexpr double kInner = 326;  // the window's 348 less its border and padding
+constexpr double kDewInner = kWidth - 2 * (kDewGap + 1);  // 이슬: less the line round it and kDewGap
 constexpr double kTrack = kInner - 24;
 
 const Palette* g_c = &kDark;  // the palette the open window is drawn with
@@ -1812,7 +2001,7 @@ const Palette* g_c = &kDark;  // the palette the open window is drawn with
 constexpr PCWSTR kGlyphMonitor = L"\uE7F4", kGlyphLaptop = L"\uE7F8", kGlyphLink = L"\uE71B",
                  kGlyphPower = L"\uE7E8", kGlyphSettings = L"\uE713", kGlyphBack = L"\uE72B",
                  kGlyphDown = L"\uE70D", kGlyphUp = L"\uE70E", kGlyphContrast = L"\uE7A1", kGlyphIdle = L"\uE708",
-                 kGlyphView = L"\uE890", kGlyphHide = L"\uED1A";
+                 kGlyphView = L"\uE890", kGlyphHide = L"\uED1A", kGlyphSun = L"\uE706";
 
 wuxc::TextBlock Text(const std::wstring& s, double size, uint32_t color, int weight = 400) {
     wuxc::TextBlock t;
@@ -1850,6 +2039,46 @@ wuxc::Border Box(double radius, uint32_t background) {
     b.CornerRadius({radius, radius, radius, radius});
     b.Background(Brush(background));
     return b;
+}
+
+// 이슬: a line along the top of `b` that follows its corners, the light on a raised face or
+// the shade in a groove. The fill lies under the line, and the child stays where it was.
+void TopLine(const wuxc::Border& b, uint32_t color) {
+    b.BorderThickness({0, 1, 0, 0});
+    b.BorderBrush(Brush(color));
+    b.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
+    if (auto child = b.Child().try_as<wux::FrameworkElement>()) {
+        auto margin = child.Margin();
+        margin.Top -= 1;
+        child.Margin(margin);
+    }
+}
+
+// 이슬: a raised face, a button on a module or on the glass. The dark theme's has the light
+// along its top. The light theme's is white on a module that is nearly white, where that
+// light would not show, so a faint line goes round it instead.
+void Raise(const wuxc::Border& b, const DewInk& d) {
+    if (!d.ctlRing) {
+        TopLine(b, d.lit);
+        return;
+    }
+    b.BorderThickness({1, 1, 1, 1});
+    b.BorderBrush(Brush(d.ctlRing));
+    b.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
+}
+
+// A brush that runs down an element through `stops`: where (0 its top, 1 its bottom) and the colour there.
+wuxm::LinearGradientBrush Downward(std::initializer_list<std::pair<double, uint32_t>> stops) {
+    wuxm::LinearGradientBrush brush;
+    brush.StartPoint({0, 0});
+    brush.EndPoint({0, 1});
+    for (auto [at, argb] : stops) {
+        wuxm::GradientStop stop;
+        stop.Offset(at);
+        stop.Color(Brush(argb).Color());
+        brush.GradientStops().Append(stop);
+    }
+    return brush;
 }
 
 wuxc::StackPanel HStack(double spacing) {
@@ -1931,18 +2160,20 @@ struct Button {
 };
 
 // Height 32 (28 small), radius 8. An empty label makes a square icon button (28, or `square`).
+// 이슬: a capsule (a circle for an icon); a solid one is a raised face with a light along its top.
 Button MakeButton(Kind kind, PCWSTR glyph, const std::wstring& label, bool small, std::function<void()> action,
                   double square = 28) {
     const Palette& c = *g_c;
     Button b;
-    b.root = Box(8, 0);
     bool iconOnly = label.empty();
-    b.root.Height(iconOnly ? square : small ? 28 : 32);
+    double height = iconOnly ? square : small ? 28 : 32;
+    b.root = Box(Corner(c, 8, height), 0);
+    b.root.Height(height);
     if (iconOnly) b.root.Width(square);
     else b.root.Padding({small ? 10.0 : 12.0, 0, small ? 10.0 : 12.0, 0});
     uint32_t text = kind == Kind::kGhost ? c.muted : c.fg;
-    uint32_t bg = kind == Kind::kSolid ? c.btn : 0;
-    uint32_t hover = kind == Kind::kSolid ? c.btnHover : Ink(c, 8);
+    uint32_t bg = kind != Kind::kSolid ? 0 : c.dew ? c.dew->ctl : c.btn;
+    uint32_t hover = kind == Kind::kSolid ? (c.dew ? c.dew->ctlHover : c.btnHover) : c.dew ? c.dew->wash : Ink(c, 8);
     b.root.Background(Brush(bg));
     if (kind == Kind::kSolid && &c == &kLight) {
         b.root.BorderThickness({1, 1, 1, 1});
@@ -1960,6 +2191,7 @@ Button MakeButton(Kind kind, PCWSTR glyph, const std::wstring& label, bool small
         content.Children().Append(b.label);
     }
     b.root.Child(content);
+    if (c.dew && kind == Kind::kSolid) Raise(b.root, *c.dew);
     auto root = b.root;
     auto parts = b;
     OnHover(
@@ -1981,9 +2213,10 @@ Button MakeButton(Kind kind, PCWSTR glyph, const std::wstring& label, bool small
 }
 
 // An icon button that stays on: a w10 ground and the accent glyph, no lit line under it.
+// 이슬: a circle, filled with the chosen shade of the accent while on.
 wuxc::Border MakeIconToggle(PCWSTR glyph, bool on, const std::wstring& tip, std::function<void(bool)> changed) {
     const Palette& c = *g_c;
-    auto root = Box(8, 0);
+    auto root = Box(Corner(c, 8, 28), 0);
     root.Width(28);
     root.Height(28);
     auto mark = Glyph(glyph, 14, c.muted);
@@ -1993,6 +2226,11 @@ wuxc::Border MakeIconToggle(PCWSTR glyph, bool on, const std::wstring& tip, std:
     auto hover = std::make_shared<bool>(false);
     auto paint = [root, mark, state, hover, cp = &c] {
         bool v = *state;
+        if (const DewInk* d = cp->dew) {
+            root.Background(Brush(v ? d->sel : *hover ? d->wash : 0));
+            mark.Foreground(Brush(v ? kOffWhite : *hover ? cp->fg : cp->muted));
+            return;
+        }
         root.Background(Brush(v ? Ink(*cp, 10) : *hover ? Ink(*cp, 8) : 0));
         mark.Foreground(Brush(v ? cp->accent : *hover ? cp->fg : cp->muted));
     };
@@ -2026,31 +2264,34 @@ struct Segment {
     std::shared_ptr<State> s;
     wuxc::Border root{nullptr};
 
+    // The words of an item that is not the chosen one.
+    static uint32_t Quiet(const Palette& c) { return c.dew ? c.muted : c.faint; }
+
     void Select(int index) {
         const Palette& c = *g_c;
         s->on = index;
         for (size_t i = 0; i < s->items.size(); i++) {
             bool sel = int(i) == index;
-            s->items[i].Background(Brush(sel ? Ink(c, 15) : 0));
-            s->labels[i].Foreground(Brush(sel ? c.fg : c.faint));
+            s->items[i].Background(Brush(!sel ? 0 : c.dew ? c.dew->segOn : Ink(c, 15)));
+            s->labels[i].Foreground(Brush(sel ? c.fg : Quiet(c)));
         }
     }
 };
 
-// w5 track, radius 8, 2 inside; items radius 6, 12 px 500.
+// w5 track, radius 8, 2 inside; items radius 6, 12 px 500. 이슬: a capsule groove with capsule items.
 Segment MakeSegment(std::initializer_list<std::wstring> names, int on, std::function<void(int)> picked) {
     const Palette& c = *g_c;
     Segment seg;
     seg.s = std::make_shared<Segment::State>();
-    seg.root = Box(8, Ink(c, 5));
+    seg.root = Box(Corner(c, 8, 28), c.dew ? c.dew->seg : Ink(c, 5));
     seg.root.Padding({2, 2, 2, 2});
     auto row = HStack(2);
     int i = 0;
     for (auto& name : names) {
-        auto item = Box(6, 0);
+        auto item = Box(Corner(c, 6, 24), 0);
         item.Height(24);
-        item.Padding({10, 0, 10, 0});
-        auto label = Text(name, 12, c.faint, 500);
+        item.Padding({c.dew ? 14.0 : 10.0, 0, c.dew ? 14.0 : 10.0, 0});
+        auto label = Text(name, 12, Segment::Quiet(c), 500);
         label.HorizontalAlignment(wux::HorizontalAlignment::Center);
         item.Child(label);
         row.Children().Append(item);
@@ -2059,7 +2300,7 @@ Segment MakeSegment(std::initializer_list<std::wstring> names, int on, std::func
         auto state = seg.s;
         OnHover(
             item, [label, cp = &c] { label.Foreground(Brush(cp->fg)); },
-            [label, state, i, cp = &c] { label.Foreground(Brush(state->on == i ? cp->fg : cp->faint)); });
+            [label, state, i, cp = &c] { label.Foreground(Brush(state->on == i ? cp->fg : Segment::Quiet(*cp))); });
         OnClick(item, [seg, i, picked] {
             auto copy = seg;
             copy.Select(i);
@@ -2068,14 +2309,47 @@ Segment MakeSegment(std::initializer_list<std::wstring> names, int on, std::func
         i++;
     }
     seg.root.Child(row);
+    if (c.dew) TopLine(seg.root, c.dew->wellTop);
     seg.Select(on);
     return seg;
 }
 
 // ---- the switch: 40 x 22, lit line inside and a lit knob when on ------------------
 
+// 이슬's: a 38 x 22 capsule, the accent while on, with a knob of 18 and a shade under it.
+wuxc::Border MakeDewSwitch(bool on, std::function<void(bool)> changed) {
+    const Palette& c = *g_c;
+    auto track = Box(11, 0);
+    track.Width(38);
+    track.Height(22);
+    wuxc::Canvas canvas;
+    wuxs::Ellipse shade, knob;
+    for (auto* e : {&shade, &knob}) {
+        e->Width(18);
+        e->Height(18);
+        e->Fill(Brush(e == &knob ? c.dew->knob : c.dew->knobShade));
+        canvas.Children().Append(*e);
+    }
+    wuxc::Canvas::SetTop(shade, 3);
+    wuxc::Canvas::SetTop(knob, 2);
+    track.Child(canvas);
+    auto state = std::make_shared<bool>(on);
+    auto paint = [track, shade, knob, state, cp = &c] {
+        track.Background(Brush(*state ? cp->accent : cp->dew->off));
+        for (auto* e : {&shade, &knob}) wuxc::Canvas::SetLeft(*e, *state ? 18 : 2);
+    };
+    paint();
+    OnClick(track, [state, paint, changed] {
+        *state = !*state;
+        paint();
+        changed(*state);
+    });
+    return track;
+}
+
 wuxc::Border MakeSwitch(bool on, std::function<void(bool)> changed) {
     const Palette& c = *g_c;
+    if (c.dew) return MakeDewSwitch(on, std::move(changed));
     auto track = Box(11, 0);
     track.Width(40);
     track.Height(22);
@@ -2146,7 +2420,8 @@ void StyleTextBox(const wuxc::TextBox& box, const Palette& c) {
              {L"TextControlBackgroundFocused", 0}, {L"TextControlBorderBrush", 0},
              {L"TextControlBorderBrushPointerOver", 0}, {L"TextControlBorderBrushFocused", 0},
              {L"TextControlForeground", c.fg}, {L"TextControlForegroundPointerOver", c.fg},
-             {L"TextControlForegroundFocused", c.fg}, {L"TextControlSelectionHighlightColor", c.accent}})
+             {L"TextControlForegroundFocused", c.fg},
+             {L"TextControlSelectionHighlightColor", c.dew ? c.dew->sel : c.accent}})
         res.Insert(box_value(key), Brush(argb));
     res.Insert(box_value(L"TextControlThemeMinHeight"), box_value(0.0));
     res.Insert(box_value(L"TextControlThemeMinWidth"), box_value(0.0));
@@ -2171,10 +2446,10 @@ int TypedNumber(const wuxc::TextBox& box, int fallback) {
 }
 
 // w8 field, height 28, radius 8: the number, then its unit in the faint colour. A `width`
-// gives a fixed field with the number in the middle (the range fields).
+// gives a fixed field with the number in the middle (the range fields). 이슬: a capsule.
 wuxc::Border NumberBox(int value, int lo, int hi, PCWSTR unit, std::function<void(int)> changed, double width = 0) {
     const Palette& c = *g_c;
-    auto field = Box(8, Ink(c, 8));
+    auto field = Box(Corner(c, 8, 28), c.dew ? c.dew->field : Ink(c, 8));
     field.Height(28);
     field.BorderThickness({1, 1, 1, 1});
     field.BorderBrush(Brush(0));
@@ -2226,12 +2501,24 @@ wuxc::Border NumberBox(int value, int lo, int hi, PCWSTR unit, std::function<voi
 
 // ---- panels, rows, section heads ----------------------------------------------------------
 
-// A w5 panel, radius 12; its rows are parted by a w5 line.
-wuxc::Border PanelOf(const std::vector<wux::FrameworkElement>& rows) {
+// A w5 panel, radius 12; its rows are parted by a w5 line. 이슬: a module, a lighter face
+// with a light along its top, whose line between rows stops short of its sides; without
+// `lines` the rows only stand apart.
+wuxc::Border PanelOf(const std::vector<wux::FrameworkElement>& rows, bool lines = true) {
     const Palette& c = *g_c;
-    auto panel = Box(12, Ink(c, 5));
+    auto panel = Box(c.dew ? kDewModule : 12, c.dew ? c.dew->mod : Ink(c, 5));
     auto stack = VStack(0);
     for (size_t i = 0; i < rows.size(); i++) {
+        if (c.dew) {
+            if (i && lines) {
+                auto line = Box(0, c.dew->line);
+                line.Height(1);
+                line.Margin({12, 0, 12, 0});
+                stack.Children().Append(line);
+            }
+            stack.Children().Append(rows[i]);
+            continue;
+        }
         wuxc::Border wrap;
         if (i) {
             wrap.BorderThickness({0, 1, 0, 0});
@@ -2241,6 +2528,7 @@ wuxc::Border PanelOf(const std::vector<wux::FrameworkElement>& rows) {
         stack.Children().Append(wrap);
     }
     panel.Child(stack);
+    if (c.dew) TopLine(panel, c.dew->lit);
     return panel;
 }
 
@@ -2273,31 +2561,38 @@ wuxc::Grid OptionRow(const wux::FrameworkElement& lead, const std::wstring& titl
 wuxc::Grid SectionHead(const std::wstring& title) {
     const Palette& c = *g_c;
     auto g = Columns({-1}, 8);
-    g.Margin({2, 16, 2, 6});
+    // 이슬 sets the title over the rows' words, which stand 12 inside their module.
+    g.Margin(c.dew ? wux::Thickness{12, 14, 12, 6} : wux::Thickness{2, 16, 2, 6});
     g.Children().Append(Text(title, 12, c.muted, 600));
     return g;
 }
 
-// A key cap: w8, radius 4, height 20, 11 px 500 in the muted colour.
+// A key cap: w8, radius 4, height 20, 11 px 500 in the muted colour. 이슬: radius kDewKey (a
+// capsule would read as a badge, not a key) and the words' own colour.
 wuxc::Border KeyCap(const std::wstring& label) {
     const Palette& c = *g_c;
-    auto cap = Box(4, Ink(c, 8));
+    auto cap = Box(c.dew ? kDewKey : 4, c.dew ? c.dew->kbd : Ink(c, 8));
     cap.Height(20);
     cap.Padding({6, 0, 6, 0});
-    cap.Child(Text(label, 11, c.muted, 500));
+    cap.Child(Text(label, 11, c.dew ? c.fg : c.muted, 500));
     return cap;
 }
 
 // ---- the row slider: name and value on one line, a thin track, a tick at the value -------
+// 이슬: a quiet line of name and value over a thick capsule whose fill carries a glyph.
 
 struct Slider {
     struct State {
         int value = 0, wheel = 0;
         bool dragging = false, typing = false;
         wuxc::Border fill{nullptr}, tick{nullptr};
-        wuxc::TextBlock text{nullptr};
+        wuxc::TextBlock text{nullptr}, mark{nullptr};  // mark: 이슬's glyph in the fill
         wuxc::TextBox box{nullptr};
         bool percent = true;
+        // The track's width, and how much of it the fill has at 0: nothing, or in 이슬 its
+        // round end, which the value moves from one end of the track to the other.
+        double track = kTrack, cap = 0;
+        const Palette* c = nullptr;
         std::function<void(int)> changed;
     };
     std::shared_ptr<State> s;
@@ -2305,9 +2600,10 @@ struct Slider {
 
     static void Show(State& s, int v) {
         s.value = v;
-        double x = kTrack * std::clamp(v, 0, 100) / 100.0;
-        s.fill.Width(x);
-        s.tick.Margin({std::clamp(x - 1, 0.0, kTrack - 2), 0, 0, 0});
+        double x = s.cap + (s.track - s.cap) * std::clamp(v, 0, 100) / 100.0;
+        s.fill.Width(v < 0 ? 0 : x);
+        if (s.tick) s.tick.Margin({std::clamp(x - 1, 0.0, s.track - 2), 0, 0, 0});
+        if (s.mark) s.mark.Foreground(Brush(v < 0 ? s.c->faint : s.c->dew->onAccent));
         s.text.Text(v < 0 ? std::wstring(L"—") : s.percent ? Format(L"%d %%", v) : std::to_wstring(v));
     }
     void Set(int v) {
@@ -2315,41 +2611,37 @@ struct Slider {
     }
 };
 
-// `sub`: the quieter contrast line under a monitor (20 high, 12 px, the value in fg).
-Slider MakeSlider(PCWSTR glyph, const std::wstring& name, int value, bool percent, bool sub,
-                  const wux::FrameworkElement& extra, std::function<void(int)> changed) {
-    const Palette& c = *g_c;
-    Slider sl;
-    sl.s = std::make_shared<Slider::State>();
-    auto s = sl.s;
-    s->percent = percent;
-    s->changed = std::move(changed);
-    sl.root = VStack(4);
+// The value: a number, or a box to type one into after a press.
+void ValueField(Slider::State& s, const wuxc::Grid& host, double size, uint32_t color, int weight) {
+    host.Background(Brush(0));
+    s.text = Text(L"", size, color, weight);
+    s.text.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    s.box = wuxc::TextBox();
+    StyleTextBox(s.box, *s.c);
+    s.box.FontWeight(Weight(weight));
+    s.box.FontSize(size);
+    s.box.Width(30);
+    s.box.TextAlignment(wux::TextAlignment::Right);
+    s.box.InputScope(NumberScope());
+    s.box.Visibility(wux::Visibility::Collapsed);
+    host.Children().Append(s.text);
+    host.Children().Append(s.box);
+}
 
+// The default style's slider: a glyph, the name and the value, then a thin track with a tick.
+void DressSlider(Slider& sl, const wuxc::Grid& valueHost, const wuxc::Grid& track, PCWSTR glyph,
+                 const std::wstring& name, bool sub, const wux::FrameworkElement& extra) {
+    auto& s = *sl.s;
+    const Palette& c = *s.c;
     auto top = Columns({0, -1, 0, 0}, 8);
     top.Height(sub ? 20 : 22);
     top.Children().Append(Glyph(glyph, 14, c.muted));
     top.Children().Append(InColumn(Text(name, sub ? 12 : 13, sub ? c.muted : c.fg), 1));
-    // The value: a number, or a box to type one into after a press.
-    wuxc::Grid valueHost;
-    valueHost.Background(Brush(0));
-    s->text = Text(L"", sub ? 12 : 13, c.fg, 600);
-    s->text.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    s->box = wuxc::TextBox();
-    StyleTextBox(s->box, c);
-    s->box.FontWeight(Weight(600));
-    s->box.FontSize(sub ? 12 : 13);
-    s->box.Width(30);
-    s->box.TextAlignment(wux::TextAlignment::Right);
-    s->box.InputScope(NumberScope());
-    s->box.Visibility(wux::Visibility::Collapsed);
-    valueHost.Children().Append(s->text);
-    valueHost.Children().Append(s->box);
+    ValueField(s, valueHost, sub ? 12 : 13, c.fg, 600);
     top.Children().Append(InColumn(valueHost, 2));
     if (extra) top.Children().Append(InColumn(extra, 3));
     sl.root.Children().Append(top);
 
-    wuxc::Grid track;
     track.Height(14);
     track.Width(kTrack);
     track.HorizontalAlignment(wux::HorizontalAlignment::Left);
@@ -2357,17 +2649,74 @@ Slider MakeSlider(PCWSTR glyph, const std::wstring& name, int value, bool percen
     auto line = Box(2, Ink(c, 8));
     line.Height(4);
     line.VerticalAlignment(wux::VerticalAlignment::Center);
-    s->fill = Box(2, c.accent);
-    s->fill.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    line.Child(s->fill);
-    s->tick = Box(1, c.fg);
-    s->tick.Width(2);
-    s->tick.Height(14);
-    s->tick.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    s->tick.IsHitTestVisible(false);
+    s.fill = Box(2, c.accent);
+    s.fill.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    line.Child(s.fill);
+    s.tick = Box(1, c.fg);
+    s.tick.Width(2);
+    s.tick.Height(14);
+    s.tick.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    s.tick.IsHitTestVisible(false);
     track.Children().Append(line);
-    track.Children().Append(s->tick);
+    track.Children().Append(s.tick);
     sl.root.Children().Append(track);
+}
+
+// 이슬's slider: the name and the value in the quiet colour, then a groove kDewFat tall with
+// the accent filling it up to the value. The fill is never shorter than its round end, so
+// the glyph in it always lies on the accent.
+void DressDewSlider(Slider& sl, const wuxc::Grid& valueHost, const wuxc::Grid& track, PCWSTR glyph,
+                    const std::wstring& name, const wux::FrameworkElement& extra) {
+    auto& s = *sl.s;
+    const Palette& c = *s.c;
+    const DewInk& d = *c.dew;
+    s.track = kDewInner - 24;
+    s.cap = kDewFat;
+    auto top = Columns({-1, 0, 0}, 8);
+    top.Height(20);
+    top.Children().Append(Text(name, 12, c.muted));
+    ValueField(s, valueHost, 12, c.muted, 400);
+    top.Children().Append(InColumn(valueHost, 1));
+    if (extra) top.Children().Append(InColumn(extra, 2));
+    sl.root.Children().Append(top);
+
+    track.Height(kDewFat);
+    track.Width(s.track);
+    track.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    track.Background(Brush(0));
+    auto well = Box(kDewFat / 2, d.well);
+    TopLine(well, d.wellTop);
+    s.fill = Box(kDewFat / 2, c.accent);
+    s.fill.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    s.fill.BorderThickness({0, 1, 0, 1});
+    s.fill.BorderBrush(Downward({{0, d.fillTop}, {1, d.fillBottom}}));
+    s.fill.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
+    s.mark = Glyph(glyph, 14, d.onAccent);
+    s.mark.Width(kDewFat);
+    s.mark.TextAlignment(wux::TextAlignment::Center);
+    s.mark.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    s.mark.IsHitTestVisible(false);
+    track.Children().Append(well);
+    track.Children().Append(s.fill);
+    track.Children().Append(s.mark);
+    sl.root.Children().Append(track);
+}
+
+// `sub`: the quieter contrast line under a monitor (20 high, 12 px, the value in fg). In 이슬
+// the monitor's own slider carries the sun and a `sub` one its own glyph.
+Slider MakeSlider(PCWSTR glyph, const std::wstring& name, int value, bool percent, bool sub,
+                  const wux::FrameworkElement& extra, std::function<void(int)> changed) {
+    const Palette& c = *g_c;
+    Slider sl;
+    sl.s = std::make_shared<Slider::State>();
+    auto s = sl.s;
+    s->percent = percent;
+    s->c = &c;
+    s->changed = std::move(changed);
+    sl.root = VStack(4);
+    wuxc::Grid valueHost, track;
+    if (c.dew) DressDewSlider(sl, valueHost, track, sub ? glyph : kGlyphSun, name, extra);
+    else DressSlider(sl, valueHost, track, glyph, name, sub, extra);
     Slider::Show(*s, value);
 
     auto setTo = [s](int v) {
@@ -2376,7 +2725,7 @@ Slider MakeSlider(PCWSTR glyph, const std::wstring& name, int value, bool percen
         Slider::Show(*s, v);
         s->changed(v);
     };
-    auto atX = [setTo](double x) { setTo(int(std::lround(x / kTrack * 100))); };
+    auto atX = [s, setTo](double x) { setTo(int(std::lround((x - s->cap / 2) / (s->track - s->cap) * 100))); };
     Keep(track.PointerPressed(winrt::auto_revoke, [s, track, atX](auto&&, wux::Input::PointerRoutedEventArgs const& args) {
         args.Handled(true);
         s->dragging = track.CapturePointer(args.Pointer());
@@ -2759,8 +3108,8 @@ wux::FrameworkElement BuildMonitorRow(const Mon& m) {
     const Palette& c = *p.c;
     std::wstring id = m.id;
     auto row = VStack(0);
-    row.Padding({12, 10, 12, 12});
     bool open = p.open.contains(id);
+    row.Padding(c.dew ? wux::Thickness{12, 5, 12, open ? 9.0 : 5.0} : wux::Thickness{12, 10, 12, 12});
     wux::FrameworkElement chevron{nullptr};
     if (!m.internal) {
         auto more = MakeButton(Kind::kGhost, open ? kGlyphUp : kGlyphDown, L"", true,
@@ -2769,9 +3118,9 @@ wux::FrameworkElement BuildMonitorRow(const Mon& m) {
                                    if (!g_panel->open.erase(id)) g_panel->open.insert(id);
                                    ShowPage(Page::kMain);
                                },
-                               24);
-        more.root.Margin({0, 0, -4, 0});
-        if (open) more.root.Background(Brush(Ink(c, 8)));
+                               c.dew ? 20 : 24);
+        if (!c.dew) more.root.Margin({0, 0, -4, 0});
+        if (open) more.root.Background(Brush(c.dew ? c.dew->wash : Ink(c, 8)));
         SetTip(more.root, T(L"대비와 전원", L"Contrast & power"));
         chevron = more.root;
     }
@@ -2781,7 +3130,7 @@ wux::FrameworkElement BuildMonitorRow(const Mon& m) {
     p.sliders[id] = slider;
     if (open) {
         auto more = VStack(10);
-        more.Margin({0, 12, 0, 0});
+        more.Margin({0, c.dew ? 10.0 : 12.0, 0, 0});
         if (m.contrastOk) {
             auto contrast = MakeSlider(kGlyphContrast, T(L"대비", L"Contrast"), m.contrast, false, true, nullptr,
                                        [id](int v) { ChangeContrast(id, v); });
@@ -2829,16 +3178,18 @@ wux::UIElement BuildMain() {
                                {});
         rows.push_back(empty);
     }
-    auto list = PanelOf(rows);
-    list.Margin({0, 8, 0, 0});
+    // 이슬: one module right under the head, the monitors 10 apart in it with no line between.
+    auto list = PanelOf(rows, !c.dew);
+    if (c.dew) list.Padding({0, 7, 0, 7});
+    else list.Margin({0, 8, 0, 0});
     page.Children().Append(list);
 
     // Monitors that do not answer: say why, with a way to look again.
     if (!off.empty()) {
         std::wstring names;
         for (auto& n : off) names += (names.empty() ? L"" : L", ") + n;
-        auto notice = Box(12, Ink(c, 5));
-        notice.Margin({0, 8, 0, 0});
+        auto notice = Box(c.dew ? kDewModule : 12, c.dew ? c.dew->mod : Ink(c, 5));
+        notice.Margin({0, c.dew ? kDewGap : 8, 0, 0});
         notice.Padding({12, 10, 10, 10});
         auto line = Columns({0, -1, 0}, 10);
         line.Children().Append(Glyph(kGlyphMonitor, 14, c.muted));
@@ -2854,14 +3205,20 @@ wux::UIElement BuildMain() {
         again.root.VerticalAlignment(wux::VerticalAlignment::Center);
         line.Children().Append(InColumn(again.root, 2));
         notice.Child(line);
+        if (c.dew) TopLine(notice, c.dew->lit);
         page.Children().Append(notice);
     }
 
     wuxc::Border foot;
-    foot.BorderThickness({0, 1, 0, 0});
-    foot.BorderBrush(Brush(Ink(c, 8)));
-    foot.Padding({4, 8, 4, 0});
-    foot.Margin({0, 8, 0, 0});
+    if (c.dew) {
+        // On the glass under the module, with no line: its words under the module's.
+        foot.Padding({12, 8, 8, 6});
+    } else {
+        foot.BorderThickness({0, 1, 0, 0});
+        foot.BorderBrush(Brush(Ink(c, 8)));
+        foot.Padding({4, 8, 4, 0});
+        foot.Margin({0, 8, 0, 0});
+    }
     auto footRow = Columns({0, -1, 0}, 8);
     footRow.Children().Append(Glyph(kGlyphIdle, 12, c.faint));
     footRow.Children().Append(InColumn(Text(IdleFoot(), 12, c.faint), 1));
@@ -2907,7 +3264,7 @@ wuxc::UserControl HotKeyField(int which) {
     wuxc::UserControl field;
     field.IsTabStop(true);
     field.UseSystemFocusVisuals(false);
-    auto box = Box(8, Ink(c, 8));
+    auto box = Box(Corner(c, 8, 28), c.dew ? c.dew->field : Ink(c, 8));
     box.Height(28);
     box.Padding({recording ? 8.0 : 6.0, 0, recording ? 10.0 : 6.0, 0});
     box.BorderThickness({1, 1, 1, 1});
@@ -3091,13 +3448,15 @@ wux::UIElement BuildSettings() {
 // ---- the frame ---------------------------------------------------------------------
 
 // The top line (32): the title and three icon buttons, or a way back and the page's name.
+// 이슬: 40, the title over the modules' words and the buttons 6 in from the glass's edge.
 wux::UIElement BuildHead(Page page) {
     const Palette& c = *g_panel->c;
     if (page == Page::kMain) {
         auto row = Columns({-1, 0, 0, 0}, 4);
-        row.Height(32);
+        row.Height(c.dew ? 40 : 32);
+        if (c.dew) row.Padding({0, 0, 6, 0});
         auto title = Text(T(L"밝기", L"Brightness"), 13, c.fg, 600);
-        title.Margin({6, 0, 0, 0});
+        title.Margin({c.dew ? 12.0 : 6.0, 0, 0, 0});
         row.Children().Append(title);
         auto link = MakeIconToggle(kGlyphLink, g_prefs.link, T(L"모두 함께", L"Link all"), [](bool on) {
             g_prefs.link = on;
@@ -3115,7 +3474,8 @@ wux::UIElement BuildHead(Page page) {
         return row;
     }
     auto row = Columns({0, -1}, 4);
-    row.Height(32);
+    row.Height(c.dew ? 40 : 32);
+    if (c.dew) row.Padding({6, 0, 0, 0});
     auto back = MakeButton(Kind::kGhost, kGlyphBack, L"", false, [] {
         if (g_recording) {
             g_recording = 0;
@@ -3147,11 +3507,11 @@ wux::UIElement BuildConfirmOff() {
         : g_korean ? Format(L"%s 화면을 끕니다. 모니터의 전원 버튼으로 다시 켭니다.", name.c_str())
                    : Format(L"Turns off %s. Use the monitor's power button to turn it back on.", name.c_str()),
         {})});
-    ask.Margin({0, 8, 0, 0});
+    if (!c.dew) ask.Margin({0, 8, 0, 0});
     page.Children().Append(ask);
     auto buttons = HStack(8);
     buttons.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    buttons.Margin({0, 12, 0, 0});
+    buttons.Margin(c.dew ? wux::Thickness{0, 8, 6, 6} : wux::Thickness{0, 12, 0, 0});
     buttons.Children().Append(MakeButton(Kind::kGhost, nullptr, T(L"취소", L"Cancel"), false, [] {
                                   ShowPage(Page::kMain);
                               }).root);
@@ -3196,8 +3556,10 @@ void AllowHostBackdrop() {
         0);
 }
 
-// The flyout's own presenter shows nothing: the bubble inside draws the glass.
-wux::Style BarePresenter() {
+// The flyout's own presenter shows nothing: the bubble inside draws the glass. 이슬's window
+// has a deep, soft shadow, which is the flyout's own, cast by a presenter of the window's shape.
+wux::Style BarePresenter(const Palette& c) {
+    double corner = c.dew ? kDewWindow + 1 : 0;
     wux::Style style{winrt::xaml_typename<wuxc::FlyoutPresenter>()};
     auto setters = style.Setters();
     auto set = [&](const wux::DependencyProperty& property, const wf::IInspectable& value) {
@@ -3206,13 +3568,58 @@ wux::Style BarePresenter() {
     set(wuxc::Control::PaddingProperty(), XamlBox(wux::Thickness{}));
     set(wuxc::Control::BackgroundProperty(), Brush(0));
     set(wuxc::Control::BorderThicknessProperty(), XamlBox(wux::Thickness{}));
-    set(wuxc::Control::CornerRadiusProperty(), XamlBox(wux::CornerRadius{}));
-    set(wuxc::FlyoutPresenter::IsDefaultShadowEnabledProperty(), box_value(false));
+    set(wuxc::Control::CornerRadiusProperty(), XamlBox(wux::CornerRadius{corner, corner, corner, corner}));
+    set(wuxc::FlyoutPresenter::IsDefaultShadowEnabledProperty(), box_value(c.dew != nullptr));
     set(wux::FrameworkElement::MinWidthProperty(), box_value(0.0));
     set(wux::FrameworkElement::MinHeightProperty(), box_value(0.0));
     set(wux::FrameworkElement::MaxWidthProperty(), box_value(10000.0));
     set(wux::FrameworkElement::MaxHeightProperty(), box_value(10000.0));
     return style;
+}
+
+// 이슬's window: a dark line round it, then the frost with a light just inside its edge,
+// bright along the top; what it holds sits kDewGap in from that edge.
+wuxc::Border DewBubble(const Palette& c, const wux::UIElement& content) {
+    const DewInk& d = *c.dew;
+    auto glass = Box(kDewWindow, 0);
+    glass.Background(GlassBrush(c));
+    glass.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
+    glass.BorderThickness({1, 1, 1, 1});
+    glass.BorderBrush(Downward({{0, d.rimTop}, {0.35, d.rimMid}, {1, d.rimEnd}}));
+    glass.Padding({kDewGap - 1, kDewGap - 1, kDewGap - 1, kDewGap - 1});
+    glass.Child(content);
+    auto edge = Box(kDewWindow + 1, 0);
+    edge.Width(kWidth);
+    edge.BorderThickness({1, 1, 1, 1});
+    edge.BorderBrush(Brush(d.edge));
+    edge.Child(glass);
+    return edge;
+}
+
+// The window's frame in the open window's palette: the glass, and in it the places of the
+// head and of the page. It is the flyout's content.
+void BuildBubble() {
+    auto& p = *g_panel;
+    const Palette& c = *p.c;
+    auto frame = VStack(0);
+    p.headHost = wuxc::Border();
+    p.pageHost = wuxc::Border();
+    frame.Children().Append(p.headHost);
+    frame.Children().Append(p.pageHost);
+    if (c.dew) {
+        p.bubble = DewBubble(c, frame);
+    } else {
+        // Width 348, padding 10, radius 12, a w8 edge.
+        p.bubble = wuxc::Border();
+        p.bubble.Width(kWidth);
+        p.bubble.Padding({10, 10, 10, 10});
+        p.bubble.CornerRadius({12, 12, 12, 12});
+        p.bubble.Background(GlassBrush(c));
+        p.bubble.BorderThickness({1, 1, 1, 1});
+        p.bubble.BorderBrush(Brush(Ink(c, 8)));
+        p.bubble.Child(frame);
+    }
+    p.bubble.RequestedTheme(IsLight(c) ? wux::ElementTheme::Light : wux::ElementTheme::Dark);
 }
 
 void ClosePanel() {
@@ -3255,26 +3662,10 @@ void TogglePanel(Widget& w) {
     p.taskbar = w.taskbar;
     p.c = &PaletteFor(w.root);
     g_c = p.c;
-    const Palette& c = *p.c;
-
-    // Width 348, padding 10, radius 12, a w8 edge.
-    p.bubble = wuxc::Border();
-    p.bubble.Width(348);
-    p.bubble.Padding({10, 10, 10, 10});
-    p.bubble.CornerRadius({12, 12, 12, 12});
-    p.bubble.Background(GlassBrush(c));
-    p.bubble.BorderThickness({1, 1, 1, 1});
-    p.bubble.BorderBrush(Brush(Ink(c, 8)));
-    p.bubble.RequestedTheme(&c == &kLight ? wux::ElementTheme::Light : wux::ElementTheme::Dark);
-    auto frame = VStack(0);
-    p.headHost = wuxc::Border();
-    p.pageHost = wuxc::Border();
-    frame.Children().Append(p.headHost);
-    frame.Children().Append(p.pageHost);
-    p.bubble.Child(frame);
+    BuildBubble();
 
     p.flyout = wuxc::Flyout();
-    p.flyout.FlyoutPresenterStyle(BarePresenter());
+    p.flyout.FlyoutPresenterStyle(BarePresenter(*p.c));
     p.flyout.Content(p.bubble);
     p.flyout.ShouldConstrainToRootBounds(false);
     p.flyout.ShowMode(wuxc::Primitives::FlyoutShowMode::Standard);
