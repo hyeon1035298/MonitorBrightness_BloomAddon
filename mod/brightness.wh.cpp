@@ -2674,6 +2674,7 @@ void DressDewSlider(Slider& sl, const wuxc::Grid& valueHost, const wuxc::Grid& t
     s.cap = kDewFat;
     auto top = Columns({-1, 0, 0}, 8);
     top.Height(20);
+    sl.root.Spacing(2);  // with the name's line of 16 in that 20, 4 from the name to the groove
     top.Children().Append(Text(name, 12, c.muted));
     ValueField(s, valueHost, 12, c.muted, 400);
     top.Children().Append(InColumn(valueHost, 1));
@@ -3109,7 +3110,7 @@ wux::FrameworkElement BuildMonitorRow(const Mon& m) {
     std::wstring id = m.id;
     auto row = VStack(0);
     bool open = p.open.contains(id);
-    row.Padding(c.dew ? wux::Thickness{12, 5, 12, open ? 9.0 : 5.0} : wux::Thickness{12, 10, 12, 12});
+    row.Padding(c.dew ? wux::Thickness{12, 4, 12, open ? 8.0 : 4.0} : wux::Thickness{12, 10, 12, 12});
     wux::FrameworkElement chevron{nullptr};
     if (!m.internal) {
         auto more = MakeButton(Kind::kGhost, open ? kGlyphUp : kGlyphDown, L"", true,
@@ -3178,9 +3179,10 @@ wux::UIElement BuildMain() {
                                {});
         rows.push_back(empty);
     }
-    // 이슬: one module right under the head, the monitors 10 apart in it with no line between.
+    // 이슬: one module right under the head, the monitors 10 apart in it with no line between
+    // and 12 from its edge to the first name and from the last groove.
     auto list = PanelOf(rows, !c.dew);
-    if (c.dew) list.Padding({0, 7, 0, 7});
+    if (c.dew) list.Padding({0, 6, 0, 8});
     else list.Margin({0, 8, 0, 0});
     page.Children().Append(list);
 
@@ -3557,7 +3559,8 @@ void AllowHostBackdrop() {
 }
 
 // The flyout's own presenter shows nothing: the bubble inside draws the glass. 이슬's window
-// has a deep, soft shadow, which is the flyout's own, cast by a presenter of the window's shape.
+// has a deep, soft shadow, which is the flyout's own, cast by a presenter of the window's shape
+// and deepened once the flyout is open (PanelOpened).
 wux::Style BarePresenter(const Palette& c) {
     double corner = c.dew ? kDewWindow + 1 : 0;
     wux::Style style{winrt::xaml_typename<wuxc::FlyoutPresenter>()};
@@ -3622,6 +3625,25 @@ void BuildBubble() {
     p.bubble.RequestedTheme(IsLight(c) ? wux::ElementTheme::Light : wux::ElementTheme::Dark);
 }
 
+// How far 이슬's window stands off the screen: twice a flyout's own 32, so the shadow the
+// flyout casts under it is deep and soft (about 95 px down from the window, 60 beside it).
+constexpr float kDewLift = 64;
+
+// The flyout has opened: its popup window may draw the desktop behind it, and 이슬's presenter
+// is lifted to kDewLift. The flyout sets its own height as it opens, so this comes after.
+void PanelOpened() {
+    AllowHostBackdrop();
+    if (!g_panel || !g_panel->c->dew) return;
+    try {
+        for (auto e = Parent(g_panel->bubble); e; e = Parent(e))
+            if (auto presenter = e.try_as<wuxc::FlyoutPresenter>()) {
+                presenter.Translation({0, 0, kDewLift});
+                break;
+            }
+    } catch (...) {
+    }
+}
+
 void ClosePanel() {
     if (g_recording) {
         g_recording = 0;
@@ -3669,7 +3691,7 @@ void TogglePanel(Widget& w) {
     p.flyout.Content(p.bubble);
     p.flyout.ShouldConstrainToRootBounds(false);
     p.flyout.ShowMode(wuxc::Primitives::FlyoutShowMode::Standard);
-    p.opened = p.flyout.Opened(winrt::auto_revoke, [](auto&&, auto&&) { AllowHostBackdrop(); });
+    p.opened = p.flyout.Opened(winrt::auto_revoke, [](auto&&, auto&&) { PanelOpened(); });
     p.closed = p.flyout.Closed(winrt::auto_revoke, [](wf::IInspectable const& sender, auto&&) {
         if (g_panel && g_panel->flyout == sender.try_as<wuxc::Flyout>()) {
             g_panel.reset();
