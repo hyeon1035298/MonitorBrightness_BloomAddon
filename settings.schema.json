@@ -455,20 +455,26 @@
               "value": "default",
               "name": {
                 "ko": "기본",
-                "en": "Default"
+                "en": "Default",
+                "ja": "デフォルト",
+                "zh": "默认"
               }
             },
             {
               "value": "dew",
               "name": {
                 "ko": "이슬",
-                "en": "Dew"
+                "en": "Dew",
+                "ja": "朝露",
+                "zh": "晨露"
               }
             }
           ],
           "name": {
             "ko": "스타일",
-            "en": "Style"
+            "en": "Style",
+            "ja": "スタイル",
+            "zh": "风格"
           }
         }
       ]
