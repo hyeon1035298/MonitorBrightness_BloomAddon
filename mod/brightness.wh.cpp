@@ -2,7 +2,7 @@
 // @id              brightness
 // @name            Monitor Brightness
 // @description     Monitor brightness next to the taskbar clock: per-monitor sliders, hotkeys, dimming when idle
-// @version         0.3.0
+// @version         0.3.1
 // @author          Hyeon
 // @include         explorer.exe
 // @architecture    x86-64
@@ -1326,8 +1326,13 @@ void Publish(uint64_t readAt) {
     Post([list = std::move(list), readAt]() mutable { OnMonitors(std::move(list), readAt); });
 }
 
+// Slider changes still queued reach the hardware before the scan reads it, so a scan asked for before
+// the slider moved cannot publish the old value over the new one. Before the first scan there is
+// nothing to write to; the queued changes wait for their own message.
+void DoWrites();
 void ScanAndPublish() {
     uint64_t readAt = GetTickCount64();
+    if (!w_mons.empty()) DoWrites();
     Scan();
     Publish(readAt);
 }
