@@ -295,7 +295,8 @@ bool PrefsStamp(FILETIME& stamp) {
     return true;
 }
 
-void LoadPrefs() {
+// False when the file is there but was not read: what is in memory stays as it was.
+bool LoadPrefs() {
     Prefs p;
     if (!PrefsStamp(g_prefsStamp)) g_prefsStamp = {};
     std::wstring path = PrefsPath();
@@ -307,11 +308,11 @@ void LoadPrefs() {
         DWORD error = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
             g_prefsStamp = {};  // PollPrefs reads it again at its next look
-            return;
+            return false;
         }
     }
     auto o = ParseObject(text);
-    if (text && !o) return;  // read again once the file changes
+    if (text && !o) return false;  // read again once the file changes
     if (o) {
         auto& obj = *o;
         p.pillNumber = PrefInt(obj, L"pillNumber", 0, 0, 1);
@@ -337,6 +338,7 @@ void LoadPrefs() {
         }
     }
     g_prefs = p;
+    return true;
 }
 
 void SavePrefs() {
@@ -3761,7 +3763,11 @@ void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
         EditPref(m.id).name = m.name;
         named = true;
     }
-    if (named) SavePrefs();
+    // Not while a read is owed (the file is there but could not be read just now): what is in
+    // memory would go over settings not read yet. Once it is read, a later scan records the names.
+    FILETIME onDisk;
+    bool owed = PrefsStamp(onDisk) && !g_prefsStamp.dwLowDateTime && !g_prefsStamp.dwHighDateTime;
+    if (named && !owed) SavePrefs();
     Wh_Log(L"%d monitors", int(g_mons.size()));
     BackFromDim(readAt);
     if (g_noDim && AnythingToDim()) g_noDim = false;  // a monitor came, or was turned up
@@ -3787,7 +3793,7 @@ void PollPrefs() {
     FILETIME stamp;
     if (g_unloading || !PrefsStamp(stamp) || CompareFileTime(&stamp, &g_prefsStamp) == 0) return;
     Wh_Log(L"prefs.json changed; read again");
-    LoadPrefs();
+    if (!LoadPrefs()) return;  // nothing new in memory: nothing to redo
     for (auto& m : g_mons) m.value = FromHw(m, m.hw);
     g_noDim = false;  // the level, the ranges or what is shown may differ now
     if (!g_recording) RegisterKeys();
