@@ -2,7 +2,7 @@
 // @id              brightness
 // @name            Monitor Brightness
 // @description     Monitor brightness next to the taskbar clock: per-monitor sliders, hotkeys, dimming when idle
-// @version         0.3.1
+// @version         0.3.2
 // @author          Hyeon
 // @include         explorer.exe
 // @architecture    x86-64
