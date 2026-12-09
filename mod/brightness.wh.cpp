@@ -298,7 +298,21 @@ bool PrefsStamp(FILETIME& stamp) {
 void LoadPrefs() {
     Prefs p;
     if (!PrefsStamp(g_prefsStamp)) g_prefsStamp = {};
-    if (auto o = ParseObject(ReadText(PrefsPath()))) {
+    std::wstring path = PrefsPath();
+    auto text = ReadText(path);
+    // Only a missing file gives the defaults. A file that is there but cannot be read just now
+    // (another program holds it) or does not parse keeps what is in memory, so a later write
+    // does not replace the user's ranges and keys with the defaults.
+    if (!text) {
+        DWORD error = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            g_prefsStamp = {};  // PollPrefs reads it again at its next look
+            return;
+        }
+    }
+    auto o = ParseObject(text);
+    if (text && !o) return;  // read again once the file changes
+    if (o) {
         auto& obj = *o;
         p.pillNumber = PrefInt(obj, L"pillNumber", 0, 0, 1);
         p.wheelStep = PrefInt(obj, L"wheelStep", 5, 1, 25);
@@ -3705,6 +3719,8 @@ void TogglePanel(Widget& w) {
 // Monitors arriving from the worker; the tick that keeps the widget in place
 // ============================================================================
 
+void PollPrefs();  // below, with the watch on prefs.json
+
 void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
     std::vector<Mon> next;
     for (auto& v : list) {
@@ -3729,7 +3745,15 @@ void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
     g_mons = std::move(next);
     g_scanned = true;
     g_scannedAt = GetTickCount64();
-    // Bloom's page lists the ranges by name: record every present monitor once.
+    // Bloom's page lists the ranges by name: record every present monitor once. prefs.json is
+    // written whole, so what Bloom's page put there and the watch has not read yet is read
+    // first, or this write would put the older values back. Should PollPrefs's redraw fail,
+    // the rest below (the way back from a dim) still runs.
+    try {
+        PollPrefs();
+    } catch (...) {
+        Wh_Log(L"prefs.json reread failed: %08X", winrt::to_hresult());
+    }
     bool named = false;
     for (auto& m : g_mons) {
         auto it = g_prefs.monitors.find(m.id);
