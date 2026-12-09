@@ -1456,6 +1456,10 @@ struct Mon {
 };
 std::vector<Mon> g_mons;
 bool g_scanned = false;
+uint64_t g_scannedAt = 0;  // GetTickCount64 when the last scan's monitors arrived
+// A scan that arrived this recently still is what the monitors have: opening the window
+// does not read them all again then.
+constexpr uint64_t kFreshScanMs = 5000;
 
 const std::wstring* PresentName(const std::wstring& id) {
     for (auto& m : g_mons)
@@ -3668,7 +3672,8 @@ void TogglePanel(Widget& w) {
     });
     ShowPage(Page::kMain);
     ShowFlyout(w, p.flyout);
-    RequestScan();  // the list and the numbers as the monitors have them now
+    // The list and the numbers as the monitors have them now.
+    if (!g_scanned || GetTickCount64() - g_scannedAt >= kFreshScanMs) RequestScan();
 }
 
 // ============================================================================
@@ -3698,6 +3703,7 @@ void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
     }
     g_mons = std::move(next);
     g_scanned = true;
+    g_scannedAt = GetTickCount64();
     // Bloom's page lists the ranges by name: record every present monitor once.
     bool named = false;
     for (auto& m : g_mons) {
