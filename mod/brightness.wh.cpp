@@ -244,12 +244,35 @@ wdj::JsonObject ObjectOf(const wdj::IJsonValue& value) {
     return value && value.ValueType() == wdj::JsonValueType::Object ? value.GetObject() : nullptr;
 }
 
+// A value of another type (a file edited by hand) reads as `fallback`, as a missing one does:
+// GetNamedNumber, GetNamedBoolean and GetNamedString throw on it.
+double PrefNumber(const wdj::JsonObject& obj, PCWSTR name, double fallback) {
+    auto value = obj.TryLookup(name);
+    return value && value.ValueType() == wdj::JsonValueType::Number ? value.GetNumber() : fallback;
+}
+bool PrefBool(const wdj::JsonObject& obj, PCWSTR name, bool fallback) {
+    auto value = obj.TryLookup(name);
+    return value && value.ValueType() == wdj::JsonValueType::Boolean ? value.GetBoolean() : fallback;
+}
+std::wstring PrefString(const wdj::JsonObject& obj, PCWSTR name, PCWSTR fallback) {
+    auto value = obj.TryLookup(name);
+    return value && value.ValueType() == wdj::JsonValueType::String ? std::wstring(value.GetString())
+                                                                    : std::wstring(fallback);
+}
+// A number held to lo..hi before it becomes an int, which one beyond int's range would not
+// survive; NaN reads as `fallback`.
+int PrefInt(const wdj::JsonObject& obj, PCWSTR name, int fallback, int lo, int hi) {
+    double value = PrefNumber(obj, name, fallback);
+    return std::isnan(value) ? fallback : int(std::clamp(value, double(lo), double(hi)));
+}
+
 HotKey ReadKey(const wdj::JsonObject& obj, PCWSTR name, HotKey fallback) {
     auto key = ObjectOf(obj.TryLookup(name));
     if (!key) return fallback;
     HotKey k;
-    k.mods = UINT(key.GetNamedNumber(L"mods", 0)) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN);
-    k.vk = UINT(key.GetNamedNumber(L"vk", 0));
+    k.mods = UINT(PrefInt(key, L"mods", 0, 0, std::numeric_limits<int>::max())) &
+             (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN);
+    k.vk = UINT(PrefInt(key, L"vk", 0, 0, 0xFF));
     if (k.vk > 0xFE) k.vk = 0;
     return k;
 }
@@ -277,24 +300,24 @@ void LoadPrefs() {
     if (!PrefsStamp(g_prefsStamp)) g_prefsStamp = {};
     if (auto o = ParseObject(ReadText(PrefsPath()))) {
         auto& obj = *o;
-        p.pillNumber = std::clamp(int(obj.GetNamedNumber(L"pillNumber", 0)), 0, 1);
-        p.wheelStep = std::clamp(int(obj.GetNamedNumber(L"wheelStep", 5)), 1, 25);
-        p.link = obj.GetNamedBoolean(L"link", false);
+        p.pillNumber = PrefInt(obj, L"pillNumber", 0, 0, 1);
+        p.wheelStep = PrefInt(obj, L"wheelStep", 5, 1, 25);
+        p.link = PrefBool(obj, L"link", false);
         p.up = ReadKey(obj, L"keyUp", p.up);
         p.down = ReadKey(obj, L"keyDown", p.down);
-        p.keyStep = std::clamp(int(obj.GetNamedNumber(L"keyStep", 10)), 1, 50);
-        p.idleOn = obj.GetNamedBoolean(L"idleOn", false);
-        p.idleMinutes = std::clamp(int(obj.GetNamedNumber(L"idleMinutes", 5)), 1, 120);
-        p.idleLevel = std::clamp(int(obj.GetNamedNumber(L"idleLevel", 20)), 0, 100);
+        p.keyStep = PrefInt(obj, L"keyStep", 10, 1, 50);
+        p.idleOn = PrefBool(obj, L"idleOn", false);
+        p.idleMinutes = PrefInt(obj, L"idleMinutes", 5, 1, 120);
+        p.idleLevel = PrefInt(obj, L"idleLevel", 20, 0, 100);
         if (auto mons = ObjectOf(obj.TryLookup(L"monitors"))) {
             for (auto const& entry : mons) {
                 auto m = ObjectOf(entry.Value());
                 if (!m || p.monitors.size() >= kMaxMonitorPrefs) continue;
                 MonPref mp;
-                mp.lo = std::clamp(int(m.GetNamedNumber(L"lo", 0)), 0, 99);
-                mp.hi = std::clamp(int(m.GetNamedNumber(L"hi", 100)), mp.lo + 1, 100);
-                mp.hidden = m.GetNamedBoolean(L"hidden", false);
-                mp.name = std::wstring(m.GetNamedString(L"name", L""));
+                mp.lo = PrefInt(m, L"lo", 0, 0, 99);
+                mp.hi = PrefInt(m, L"hi", 100, mp.lo + 1, 100);
+                mp.hidden = PrefBool(m, L"hidden", false);
+                mp.name = PrefString(m, L"name", L"");
                 p.monitors[std::wstring(entry.Key())] = mp;
             }
         }
@@ -602,8 +625,8 @@ AccentPair ReadAccent() {
         std::wstring s = *text;
         if (!s.empty() && s[0] == 0xFEFF) s.erase(0, 1);
         if (auto o = ParseObject(s)) {
-            auto key = std::wstring(o->GetNamedString(bloom::kSettingsAccent, bloom::kAccentPresets[0].key));
-            auto custom = std::wstring(o->GetNamedString(bloom::kSettingsAccentCustom, L""));
+            auto key = PrefString(*o, bloom::kSettingsAccent, bloom::kAccentPresets[0].key);
+            auto custom = PrefString(*o, bloom::kSettingsAccentCustom, L"");
             return bloom::ResolveAccent(key, custom).value_or(bloom::kDefaultAccent);
         }
     }
@@ -2898,7 +2921,9 @@ void LoadDim() {
     if (!o) return;
     for (auto const& entry : *o) {
         if (entry.Value().ValueType() != wdj::JsonValueType::Number || g_dimFrom.size() >= kMaxMonitorPrefs) continue;
-        g_dimFrom[std::wstring(entry.Key())] = std::clamp(int(entry.Value().GetNumber()), 0, 100);
+        double value = entry.Value().GetNumber();  // held to 0..100 before it becomes an int
+        if (std::isnan(value)) continue;
+        g_dimFrom[std::wstring(entry.Key())] = int(std::clamp(value, 0.0, 100.0));
     }
     Wh_Log(L"%d monitors left dimmed by the last run", int(g_dimFrom.size()));
     g_backUntil = GetTickCount64() + kBackMs;
