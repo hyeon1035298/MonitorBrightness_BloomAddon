@@ -2,7 +2,7 @@
 
 [한국어](README.ko.md)
 
-An add-on for the [Bloom](https://github.com/hyeon1035298/Bloom) launcher that puts monitor brightness on the Windows 11 taskbar. A small monitor next to the clock shows the brightness; the wheel over it changes every monitor at once, and a click opens a window with a slider for each monitor.
+An add-on for the [Bloom](https://github.com/hyeon1035298/Bloom) launcher that puts monitor brightness on the Windows 11 taskbar. A small monitor next to the clock shows the brightness. Scrolling over it changes every monitor at once, and clicking opens a window with a slider for each monitor.
 
 - A slider per monitor, external monitors over DDC/CI and a built-in laptop panel through WMI
 - The wheel over the taskbar icon moves every monitor by the same step
@@ -42,13 +42,13 @@ The mod reaches the taskbar's XAML through internal functions of `taskbar.dll`, 
 ## Using it
 
 - **Wheel over the icon**: every shown monitor up or down by one step (5 % to start with).
-- **Click the icon**: the window. Drag or click a track, use the wheel over a row (1 % a notch), or click the number to type one. The arrow at the end of a row shows contrast and "Turn this monitor off" for that monitor; such a monitor comes back with its own power button.
+- **Click the icon** to open the window. Drag or click a slider, move it with the arrow keys, use the wheel over it (1 % a notch), or click the number to type one. The key with three dots beside a monitor's name opens the page with its contrast and "Turn off this monitor". A monitor turned off that way comes back with its own power button.
 - **Top of the window**: "All together", turn every screen off (any mouse move or key brings them back), and the settings.
 - **Settings**: the taskbar number (first monitor or average), the wheel step, each monitor's range and whether it shows in the window, the hotkeys (click a field, then press the new combination; Backspace clears it, Escape keeps the old one), the hotkey step, and dimming when idle.
 
 A monitor whose DDC/CI is off is named in the window with a "Look again" button. If a hotkey is taken by another program, its field says so.
 
-The light or dark look follows Bloom's theme, and the window's glass follows Bloom's glass effect. Everything else is saved by the mod in `%LOCALAPPDATA%\Bloom\addons\brightness\prefs.json`.
+The light or dark look follows Bloom's, the shape of the window follows Bloom's theme (Default or Glass), and the window's glass follows Bloom's glass effect. Everything else is saved by the mod in `%LOCALAPPDATA%\Bloom\addons\brightness\prefs.json`.
 
 ## Build from source
 
