@@ -86,7 +86,7 @@ jobs:
           mkdir -p "$out"
           cp LICENSE "$out/"
           for f in MonitorBrightnessHost.exe MonitorBrightnessRuntime.dll MonitorBrightness.dll symbols.txt symbols-meta.txt port-sources.txt \
-                   addon.json settings.schema.json THIRD_PARTY.md THIRD_PARTY_NOTICES.txt SOURCE.txt; do
+                   BloomWidget.exe addon.json settings.schema.json THIRD_PARTY.md THIRD_PARTY_NOTICES.txt SOURCE.txt; do
             if [ -f "build/addon/$f" ]; then
               cp "build/addon/$f" "$out/"
             elif [ "$f" != SOURCE.txt ]; then
