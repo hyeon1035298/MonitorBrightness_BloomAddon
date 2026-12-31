@@ -7,9 +7,10 @@ README.md                        English readme
 README.ko.md                     Korean readme
 THIRD_PARTY.md                   sources, credits and the runtime's libraries, shipped in the zip
 addon.conf                       the add-on's names, version and manifest fields
-settings.schema.json             the settings Bloom sets (theme and glass), shipped in the zip
+settings.schema.json             the settings Bloom sets (theme, style and glass), shipped in the zip
 mod/brightness.wh.cpp            the mod: taskbar widget, window, monitor worker
 tools/finish-bundle.py           adds the schema to the bundle's addon.json
+tools/panel-scenes.cpp           made-up states for PillTaskbar's picture host
 build.sh                         builds with PillTaskbar_BloomAddon's tools
 public-files.txt                 this list
 .github/workflows/build.yml      CI build and release zip

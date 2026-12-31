@@ -19,10 +19,11 @@
 /*
 # Monitor Brightness
 
-A monitor next to the taskbar clock shows the brightness. The wheel over it changes
-every monitor at once; clicking it opens a window with a slider per monitor, contrast
-and power for monitors that speak DDC/CI, and the settings: the range each monitor's
-0 to 100 maps to, hotkeys, and dimming while the computer is idle.
+A monitor next to the taskbar clock shows the brightness as a number and fills up with it.
+The wheel over it changes every monitor at once; clicking it opens a window with a level per
+monitor, contrast and power for monitors that speak DDC/CI, and the settings: the range each
+monitor's 0 to 100 maps to, hotkeys, and dimming while the computer is idle. The window is
+drawn in Bloom's two themes: Default and Glass.
 
 External monitors are driven over DDC/CI, a built-in panel through WMI. All hardware
 calls run on one worker thread, and only the last value per monitor is written, so a
@@ -35,7 +36,7 @@ slow monitor never holds up the taskbar.
 - pill:
   - theme: system
     $name: 테마
-    $description: 위젯과 창의 라이트·다크. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다
+    $description: 위젯과 창의 라이트와 다크 테마입니다. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다
     $options:
     - system: Windows 작업표시줄 테마
     - dark: 다크
@@ -47,7 +48,7 @@ slow monitor never holds up the taskbar.
     $name: 스타일
     $options:
     - default: 기본
-    - dew: 이슬
+    - dew: 글래스
   $name: 모양
 */
 // ==/WindhawkModSettings==
@@ -75,7 +76,6 @@ slow monitor never holds up the taskbar.
 #include <mutex>
 #include <numbers>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -98,10 +98,18 @@ slow monitor never holds up the taskbar.
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/base.h>
 
+#ifdef BLOOM_WIDGET
+#include "widget_api.h"
+#else
 #include <windhawk_utils.h>
+#endif
 
 #include "bloom_accent.h"
-#include "dew_shade.h"
+#include "bloom_settings.h"
+#include "bloom_xaml.h"
+#ifndef BLOOM_WIDGET
+#include "tray_thread.h"
+#endif
 
 namespace wf = winrt::Windows::Foundation;
 namespace wdj = winrt::Windows::Data::Json;
@@ -109,6 +117,7 @@ namespace wux = winrt::Windows::UI::Xaml;
 namespace wuxc = winrt::Windows::UI::Xaml::Controls;
 namespace wuxm = winrt::Windows::UI::Xaml::Media;
 namespace wuxs = winrt::Windows::UI::Xaml::Shapes;
+namespace ui = bloom::ui;
 using winrt::box_value;
 
 namespace {
@@ -118,7 +127,6 @@ namespace {
 // ============================================================================
 
 std::atomic<bool> g_unloading;
-std::atomic<int> g_pending;  // queued taskbar work still to run
 
 bool g_korean = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN;
 PCWSTR T(PCWSTR ko, PCWSTR en) {
@@ -146,11 +154,15 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id) {
 // for the folder above it once (it does not move while explorer runs); an answer that
 // failed is not kept. From any thread.
 std::wstring DataDir() {
+#ifdef BLOOM_WIDGET
+    return bloom::widget::folder;
+#else
     static std::mutex lock;
     static std::wstring local;
     std::lock_guard guard(lock);
     if (local.empty()) local = KnownFolder(FOLDERID_LocalAppData);
     return local + L"\\Bloom\\addons\\brightness";
+#endif
 }
 
 HINSTANCE ModuleInstance() {
@@ -178,6 +190,13 @@ std::optional<std::wstring> ReadText(const std::wstring& path, DWORD maxBytes = 
     std::wstring text(n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, bytes.data(), int(bytes.size()), text.data(), n);
     return text;
+}
+
+// Whether there is no file at `path`; false as well when that cannot be told.
+bool IsMissing(const std::wstring& path) {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
 // Whole or not at all: a temporary file, then a rename over the old one.
@@ -233,7 +252,8 @@ Prefs g_prefs;  // taskbar thread
 
 constexpr size_t kMaxMonitorPrefs = 32;
 
-FILETIME g_prefsStamp;  // prefs.json's last write time after our own last read or write
+FILETIME g_prefsStamp;     // prefs.json's last write time after our own last read or write
+bool g_prefsRead = false;  // g_prefs has what prefs.json holds; false while the file is there but was not read
 
 // False when the file is missing.
 bool PrefsStamp(FILETIME& stamp);
@@ -298,25 +318,28 @@ bool PrefsStamp(FILETIME& stamp) {
 // False when the file is there but was not read: what is in memory stays as it was.
 bool LoadPrefs() {
     Prefs p;
+    g_prefsRead = false;
     if (!PrefsStamp(g_prefsStamp)) g_prefsStamp = {};
     std::wstring path = PrefsPath();
     auto text = ReadText(path);
     // Only a missing file gives the defaults. A file that is there but cannot be read just now
-    // (another program holds it) or does not parse keeps what is in memory, so a later write
-    // does not replace the user's ranges and keys with the defaults.
-    if (!text) {
-        DWORD error = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
-            g_prefsStamp = {};  // PollPrefs reads it again at its next look
-            return false;
-        }
+    // (another program holds it) or does not parse keeps what is in memory, and until it is read
+    // only a change by the user writes it (OnMonitors): at the start memory has the defaults, which
+    // would replace the user's ranges and keys.
+    if (!text && !IsMissing(path)) {
+        g_prefsStamp = {};  // PollPrefs reads it again at its next look
+        return false;
     }
     auto o = ParseObject(text);
     if (text && !o) return false;  // read again once the file changes
     if (o) {
         auto& obj = *o;
         p.pillNumber = PrefInt(obj, L"pillNumber", 0, 0, 1);
+#ifdef BLOOM_WIDGET
+        p.wheelStep = PrefInt(obj, L"wheelStep", 5, 0, 25);
+#else
         p.wheelStep = PrefInt(obj, L"wheelStep", 5, 1, 25);
+#endif
         p.link = PrefBool(obj, L"link", false);
         p.up = ReadKey(obj, L"keyUp", p.up);
         p.down = ReadKey(obj, L"keyDown", p.down);
@@ -338,6 +361,7 @@ bool LoadPrefs() {
         }
     }
     g_prefs = p;
+    g_prefsRead = true;
     return true;
 }
 
@@ -369,6 +393,7 @@ void SavePrefs() {
     SHCreateDirectoryExW(nullptr, DataDir().c_str(), nullptr);
     if (WriteText(PrefsPath(), std::wstring(obj.Stringify()))) {
         if (!PrefsStamp(g_prefsStamp)) g_prefsStamp = {};
+        g_prefsRead = true;
     } else {
         Wh_Log(L"prefs not written: %u", GetLastError());
     }
@@ -387,202 +412,9 @@ MonPref& EditPref(const std::wstring& id) {
 // Look: light or dark, glass and style, as Bloom hands them to its add-ons
 // ============================================================================
 
-struct DewInk;
-
-// Bloom's design tokens: zinc greys and one ink whose alpha makes every overlay. The
-// accent is the one picked in Bloom (ReadAccent), rose until it is read.
-struct Palette {
-    uint32_t win, pop, btn, btnHover, fg, muted, faint, ink, accent;
-    double tintOpacity, tintLuminosity;
-    DewInk* dew = nullptr;  // 이슬's own colours; none in the default style
-};
-Palette kDark{0xFF18181B, 0xFF27272A, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFA1A1AA,
-                        0x99ECEDEE, 0x00FFFFFF, bloom::kDefaultAccent.dark, 0.75, 0.85};
-Palette kLight{0xFFF4F4F5, 0xFFFAFAFA, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46,
-                         0xFF52525B, 0x00111111, bloom::kDefaultAccent.light, 0.75, 0.9};
-
-// ---- 이슬 (Dew) ------------------------------------------------------------------
-// Bloom's other style. The window keeps its parts and their places and is drawn another
-// way: frosted glass with a dark line round it and a light just inside its edge, modules
-// that rise from the glass by a lighter fill and a light along their top, controls up to
-// kDewCapsuleMax tall as capsules, and a thick slider whose fill carries its glyph. The
-// accent stays the one picked in Bloom.
-
-constexpr uint32_t kOffWhite = 0xFFFAFAFA;  // the glyph or words on a chosen fill, in both themes
-
-// OKLCH: lightness (0-1), chroma and hue (degrees) in a space where equal steps look
-// equal, so a colour darkened here keeps the hue it is seen as.
-struct Oklch {
-    double l, c, h;
-};
-
-Oklch ToOklch(uint32_t argb) {
-    auto linear = [](BYTE v) {
-        double x = v / 255.0;
-        return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
-    };
-    double r = linear(BYTE(argb >> 16)), g = linear(BYTE(argb >> 8)), b = linear(BYTE(argb));
-    double l = std::cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
-    double m = std::cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
-    double s = std::cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
-    double a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
-    double bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
-    double hue = std::atan2(bb, a) * 180 / std::numbers::pi;
-    return {0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, std::sqrt(a * a + bb * bb), hue < 0 ? hue + 360 : hue};
-}
-
-// The linear sRGB of `o`; false where sRGB cannot show it.
-bool OklchFits(const Oklch& o, double rgb[3]) {
-    double rad = o.h * std::numbers::pi / 180, a = o.c * std::cos(rad), b = o.c * std::sin(rad);
-    auto cube = [](double v) { return v * v * v; };
-    double l = cube(o.l + 0.3963377774 * a + 0.2158037573 * b);
-    double m = cube(o.l - 0.1055613458 * a - 0.0638541728 * b);
-    double s = cube(o.l - 0.0894841775 * a - 1.2914855480 * b);
-    rgb[0] = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-    rgb[1] = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-    rgb[2] = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
-    constexpr double kSlack = 1e-6;  // the matrices' rounding
-    return std::all_of(rgb, rgb + 3, [](double v) { return v >= -kSlack && v <= 1 + kSlack; });
-}
-
-// The sRGB colour of `o`. Where its chroma is past what sRGB shows at that lightness, the
-// most chroma sRGB can show there (hue and lightness kept), found by halving.
-uint32_t FromOklch(Oklch o) {
-    double rgb[3];
-    if (!OklchFits(o, rgb)) {
-        double lo = 0, hi = o.c;
-        for (int i = 0; i < 20; i++) {
-            o.c = (lo + hi) / 2;
-            (OklchFits(o, rgb) ? lo : hi) = o.c;
-        }
-        o.c = lo;
-        OklchFits(o, rgb);
-    }
-    auto byte = [](double linear) {
-        double x = std::clamp(linear, 0.0, 1.0);
-        return uint32_t(std::nearbyint((x <= 0.0031308 ? 12.92 * x : 1.055 * std::pow(x, 1 / 2.4) - 0.055) * 255));
-    };
-    return 0xFF000000u | byte(rgb[0]) << 16 | byte(rgb[1]) << 8 | byte(rgb[2]);
-}
-
-// WCAG contrast of two colours, 1 to 21.
-double Contrast(uint32_t a, uint32_t b) {
-    auto luminance = [](uint32_t argb) {
-        auto linear = [](BYTE v) {
-            double x = v / 255.0;
-            return x <= 0.03928 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
-        };
-        return 0.2126 * linear(BYTE(argb >> 16)) + 0.7152 * linear(BYTE(argb >> 8)) + 0.0722 * linear(BYTE(argb));
-    };
-    double x = luminance(a), y = luminance(b);
-    return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
-}
-
-// The frost: the glass's tint, and the window's fill without glass.
-constexpr uint32_t kDewGlassDark = 0xFF202025, kDewGlassLight = 0xFFF2F2F6;
-
-// The fill of a chosen control, by Bloom's own steps (its Accents.SelectionShade): the
-// accent darkened a step of OKLCH lightness at a time along its own hue until off-white on
-// it reaches kSelContrast; one dark enough stays as it is. In the dark theme a shade that
-// would melt into the glass (under kSelStandOut against it) is lifted the same way for as
-// long as off-white still reads on it.
-constexpr double kSelContrast = 4.5, kSelStandOut = 1.4, kShadeStep = 0.01;
-
-uint32_t SelectionShade(uint32_t accent, bool dark) {
-    uint32_t c = accent | 0xFF000000u;
-    if (Contrast(c, kOffWhite) < kSelContrast) {
-        Oklch o = ToOklch(c);
-        for (int k = 1; o.l - k * kShadeStep > 0; k++) {
-            c = FromOklch({o.l - k * kShadeStep, o.c, o.h});
-            if (Contrast(c, kOffWhite) >= kSelContrast) break;
-        }
-    }
-    if (!dark || Contrast(c, kDewGlassDark) >= kSelStandOut) return c;
-    Oklch o = ToOklch(c);
-    for (int k = 1; o.l + k * kShadeStep < 1; k++) {
-        uint32_t lighter = FromOklch({o.l + k * kShadeStep, o.c, o.h});
-        if (Contrast(lighter, kOffWhite) < kSelContrast) break;
-        c = lighter;
-    }
-    return c;
-}
-
-// The glyph on an accent fill, which keeps the accent as it is: off-white where that stands
-// out (3:1, a mark and not words), else a dark tone of the accent's own hue.
-uint32_t OnAccent(uint32_t accent) {
-    if (Contrast(kOffWhite, accent) >= 3) return kOffWhite;
-    Oklch o = ToOklch(accent);
-    return FromOklch({0.28, std::min(o.c, 0.09), o.h});
-}
-
-struct DewInk {
-    uint32_t edge, rimTop, rimMid, rimEnd;  // the dark line round the window; the light inside its edge, top to bottom
-    uint32_t mod, lit;                      // a module on the glass; the light along the top of a raised face
-    uint32_t ctl, ctlHover, ctlRing;        // a button, one under the pointer, and the line round it (see Raise)
-    uint32_t field, wash;                   // a field to type or pick in; the wash under the pointer where no face is
-    uint32_t well, wellTop;                 // a thick slider's groove; the shade along a groove's top
-    uint32_t seg, segOn;                    // a segmented choice's groove and its chosen item
-    uint32_t off, knob, knobShade;          // a switch while off, its knob, the shade under the knob
-    uint32_t kbd, line;                     // a key cap; the line between a module's rows
-    uint32_t fillTop, fillBottom;           // on an accent fill: the light along its top, the shade along its bottom
-    uint32_t castWide, castFoot;            // the window's shadows: the wide one under it, the short one at its foot
-    uint32_t sel = 0, onAccent = 0;         // from the accent (ShadeDew): a chosen control's fill, a glyph on the accent
-    uint32_t knobOn = 0;                    // from the accent (ShadeDew): the knob of a switch that is on
-};
-DewInk kDewInkDark{.edge = 0x8C040408, .rimTop = 0x3DFFFFFF, .rimMid = 0x12FFFFFF, .rimEnd = 0x0AFFFFFF,
-                   .mod = 0x12FFFFFF, .lit = 0x1CFFFFFF, .ctl = 0x1FFFFFFF, .ctlHover = 0x2BFFFFFF,
-                   .ctlRing = 0, .field = 0x1FFFFFFF, .wash = 0x1FFFFFFF, .well = 0x1AFFFFFF,
-                   .wellTop = 0x3D040408, .seg = 0x12FFFFFF, .segOn = 0x30FFFFFF, .off = 0x33FFFFFF,
-                   .knob = 0xFFF4F4F5, .knobShade = 0x4D040408, .kbd = 0x1AFFFFFF, .line = 0x12FFFFFF,
-                   .fillTop = 0x2EFFFFFF, .fillBottom = 0x1F040408, .castWide = 0x80060414, .castFoot = 0x4D060414};
-DewInk kDewInkLight{.edge = 0x21111111, .rimTop = 0xF0F8F8F8, .rimMid = 0x80F8F8F8, .rimEnd = 0x4DF8F8F8,
-                    .mod = 0x94FAFAFA, .lit = 0xE6FAFAFA, .ctl = 0xD1FAFAFA, .ctlHover = 0xF2FAFAFA,
-                    .ctlRing = 0x17111111, .field = 0x11111111, .wash = 0x12111111, .well = 0x17111111,
-                    .wellTop = 0x17040408, .seg = 0x11111111, .segOn = 0xFFFAFAFA, .off = 0x26111111,
-                    .knob = 0xFFFAFAFA, .knobShade = 0x4D040408, .kbd = 0x12111111, .line = 0x0F111111,
-                    .fillTop = 0x33FAFAFA, .fillBottom = 0x1A040408, .castWide = 0x3828183C, .castFoot = 0x1F28183C};
-
-// The default palettes with 이슬's frost and its quieter greys.
-Palette kDewDark{0xFF18181B, kDewGlassDark, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFCDCDD5,
-                 0xFFBDBDC7, 0x00FFFFFF, bloom::kDefaultAccent.dark, 0.72, 0.85, &kDewInkDark};
-Palette kDewLight{0xFFF4F4F5, kDewGlassLight, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46,
-                  0xFF4C4C55, 0x00111111, bloom::kDefaultAccent.light, 0.74, 0.9, &kDewInkLight};
-
-// The knob of a switch that is on: the light knob, or where the accent is too close to it to
-// show it (gray, a pale colour of one's own: under kSelStandOut) the glyph ink on the accent,
-// as Bloom's own switch does.
-uint32_t KnobOn(const DewInk& d, uint32_t accent) {
-    return Contrast(d.knob, accent) >= kSelStandOut ? d.knob : d.onAccent;
-}
-
-// 이슬's colours that come from the accent. The chosen fill is shaded from the light theme's
-// accent in both themes, as Bloom's is, so the dark theme's paler accent does not change it.
-void ShadeDew() {
-    kDewInkDark.sel = SelectionShade(kDewLight.accent, true);
-    kDewInkLight.sel = SelectionShade(kDewLight.accent, false);
-    kDewInkDark.onAccent = OnAccent(kDewDark.accent);
-    kDewInkLight.onAccent = OnAccent(kDewLight.accent);
-    kDewInkDark.knobOn = KnobOn(kDewInkDark, kDewDark.accent);
-    kDewInkLight.knobOn = KnobOn(kDewInkLight, kDewLight.accent);
-}
-
-// Sizes: the window's corner, how far a module sits in from its edge (so the module's corner
-// runs beside the window's), a key cap's corner, the tallest control that is a capsule, and
-// the thick slider.
-constexpr double kDewWindow = bloom::kDewWindow, kDewGap = 4, kDewModule = kDewWindow - kDewGap, kDewKey = 6,
-                 kDewCapsuleMax = 36, kDewFat = 24;
-
-// The corner of a control `height` tall: `def` in the default style; in 이슬 a capsule up to
-// kDewCapsuleMax and a module's corner above it.
-double Corner(const Palette& c, double def, double height) {
-    return !c.dew ? def : height <= kDewCapsuleMax ? height / 2 : kDewModule;
-}
-
 // ---- the accent ---------------------------------------------------------------
-// Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
-// "accentCustom" #RRGGBB, the light theme's colour) and does not hand it to add-ons, so
-// it is read from there, with Bloom's own pairs. Without Bloom's settings the Windows
-// accent is used.
+// Bloom keeps its accent in its settings.json and does not hand it to add-ons, so it is read
+// from there (bloom_accent.h). Without Bloom's settings the Windows accent is used.
 
 using bloom::AccentPair;
 
@@ -636,55 +468,20 @@ AccentPair WindowsAccent() {
     return known.value_or(bloom::kDefaultAccent);
 }
 
-AccentPair ReadAccent() {
-    if (auto text = ReadText(bloom::SettingsPath(), 4 * 1024 * 1024)) {
-        std::wstring s = *text;
-        if (!s.empty() && s[0] == 0xFEFF) s.erase(0, 1);
-        if (auto o = ParseObject(s)) {
-            auto key = PrefString(*o, bloom::kSettingsAccent, bloom::kAccentPresets[0].key);
-            auto custom = PrefString(*o, bloom::kSettingsAccentCustom, L"");
-            return bloom::ResolveAccent(key, custom).value_or(bloom::kDefaultAccent);
-        }
-    }
-    return WindowsAccent();
-}
+// ---- the look -----------------------------------------------------------------
 
-// Puts the accent into the palettes and works out 이슬's shades of it; true when it changed.
-bool ApplyAccent(const AccentPair& a) {
-    bool same = kDark.accent == a.dark && kLight.accent == a.light;
-    if (same && kDewInkDark.sel) return false;  // shaded already
-    kDark.accent = kDewDark.accent = a.dark;
-    kLight.accent = kDewLight.accent = a.light;
-    ShadeDew();
-    return !same;
-}
-
-// Bloom's settings file is looked at again only when its time changed. While it is not
-// there the accent is Windows', which WindowsAccent keeps between the looks.
-FILETIME g_bloomSettingsTime{};
-bool RefreshAccent() {
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    FILETIME t{};
-    if (GetFileAttributesExW(bloom::SettingsPath().c_str(), GetFileExInfoStandard, &data)) t = data.ftLastWriteTime;
-    bool there = t.dwLowDateTime || t.dwHighDateTime;
-    if (there && !CompareFileTime(&t, &g_bloomSettingsTime)) return false;
-    g_bloomSettingsTime = t;
-    return ApplyAccent(there ? ReadAccent() : WindowsAccent());
-}
-
-struct Look {
-    bool known = false;  // from Bloom; else the taskbar's own theme
+// The add-on's own settings (pill.theme, pill.glass, pill.uiStyle), which Bloom sets
+// to its theme and its glass.
+struct Appearance {
+    bool known = false;  // the theme is from Bloom; else the taskbar's own
     bool dark = true;
     bool glass = true;
-    bool dew = false;  // Bloom's style: 이슬, else the default
+    bloom::Style style = bloom::Style::kDefault;
 };
-Look g_look;
+Appearance g_look;  // taskbar thread
 
-// The add-on's own settings (pill.theme, pill.glass, pill.uiStyle), which Bloom sets to its
-// own look. With "system" the widget follows the taskbar it sits on. A Bloom from before
-// the styles writes no pill.uiStyle, which reads as the default.
-Look ReadLook() {
-    Look look;
+Appearance ReadLook() {
+    Appearance look;
     PCWSTR theme = Wh_GetStringSetting(L"pill.theme");
     if (theme && (!wcscmp(theme, L"dark") || !wcscmp(theme, L"light"))) {
         look.known = true;
@@ -693,61 +490,60 @@ Look ReadLook() {
     Wh_FreeStringSetting(theme);
     look.glass = Wh_GetIntSetting(L"pill.glass") != 0;
     PCWSTR style = Wh_GetStringSetting(L"pill.uiStyle");
-    look.dew = style && !wcscmp(style, L"dew");
+    look.style = bloom::StyleOf(std::wstring_view(style ? style : L""));
     Wh_FreeStringSetting(style);
     return look;
 }
 
-const Palette& PaletteFor(const wux::FrameworkElement& onTaskbar) {
-    bool dark = g_look.known ? g_look.dark : !onTaskbar || onTaskbar.ActualTheme() != wux::ElementTheme::Light;
-    if (g_look.dew) return dark ? kDewDark : kDewLight;
-    return dark ? kDark : kLight;
+// With the theme "system" the widget and its window follow the taskbar they are on.
+bool DarkOn(const wux::FrameworkElement& onTaskbar) {
+    return g_look.known ? g_look.dark : !onTaskbar || onTaskbar.ActualTheme() != wux::ElementTheme::Light;
 }
 
-bool IsLight(const Palette& c) {
-    return &c == &kLight || &c == &kDewLight;
+// Bloom's transparency for the glass, and the style shown with its glass at it, for the light theme and the dark one.
+int g_see = bloom::kOwnSee, g_cards = bloom::kOwnCards;
+bloom::Look g_looks[2];
+
+const bloom::Look& LookOf(bool dark) {
+    return g_looks[dark];
 }
 
-wuxm::SolidColorBrush Brush(uint32_t argb) {
-    return wuxm::SolidColorBrush(winrt::Windows::UI::Color{BYTE(argb >> 24), BYTE(argb >> 16), BYTE(argb >> 8), BYTE(argb)});
+// What follows the accent in the style shown, for the light theme and the dark one. Kept, as
+// it takes a search to work out: MixTones is called when the accent, the glass or the style changes.
+AccentPair g_accent = bloom::kDefaultAccent;
+bloom::Tones g_tones[2];
+
+void MixTones() {
+    for (bool dark : {false, true}) {
+        g_looks[dark] = bloom::LookFor(g_look.style, dark);
+        if (g_look.glass) g_looks[dark] = bloom::GlassAt(g_looks[dark], g_see, g_cards);
+        g_tones[dark] = bloom::TonesFor(g_looks[dark], g_accent);
+    }
 }
 
-// A Thickness or CornerRadius boxed by XAML itself. box_value boxes these XAML structs in
-// this DLL, and a style or resource dictionary that keeps the box would release it after
-// the DLL is unloaded.
-wf::IInspectable XamlBox(wux::Thickness t) {
-    wuxc::Border b;
-    b.Padding(t);
-    return b.GetValue(wuxc::Border::PaddingProperty());
+// Reads what Bloom's settings say again: the accent, how much the glass lets through, and what may move; true when the
+// window looks different for it. While they are not there the accent is Windows', which WindowsAccent keeps between the
+// looks. While they are there but were not read the last ones stay, and the next look reads them again.
+bloom::PrefsFile g_bloomFile;
+bool RefreshAccent() {
+    if (!g_bloomFile.Changed() && g_bloomFile.Found()) return false;
+    auto prefs = g_bloomFile.Read();
+    if (!prefs) return false;
+    if (!g_bloomFile.Found()) prefs->accent = WindowsAccent();
+    bloom::SetAnimation(prefs->animation);
+    bool gauge = bloom::g_gauge.exchange(prefs->gauge) != prefs->gauge;
+    if (!gauge && prefs->accent == g_accent && prefs->see == g_see && prefs->cards == g_cards) return false;
+    g_accent = prefs->accent;
+    g_see = prefs->see;
+    g_cards = prefs->cards;
+    MixTones();
+    return true;
 }
 
-wf::IInspectable XamlBox(wux::CornerRadius r) {
-    wuxc::Border b;
-    b.CornerRadius(r);
-    return b.GetValue(wuxc::Border::CornerRadiusProperty());
-}
-
-uint32_t WithAlpha(uint32_t argb, BYTE alpha) {
-    return (argb & 0x00FFFFFF) | (uint32_t(alpha) << 24);
-}
-
-// The ink at a percent of alpha: the w5, w8, w10, w15 and w25 overlays.
-uint32_t Ink(const Palette& c, int percent) {
-    return WithAlpha(c.ink, BYTE(percent * 255 / 100));
-}
-
-wuxm::Brush GlassBrush(const Palette& c) {
-    if (!g_look.glass) return Brush(c.pop);
-    auto color = Brush(c.pop).Color();
-    wuxm::AcrylicBrush glass;
-    glass.BackgroundSource(wuxm::AcrylicBackgroundSource::HostBackdrop);
-    glass.TintColor(color);
-    glass.TintOpacity(c.tintOpacity);
-    glass.TintLuminosityOpacity(c.tintLuminosity);
-    glass.FallbackColor(color);
-    return glass;
-}
-
+#ifdef BLOOM_WIDGET
+using bloom::widget::Taskbars;
+using bloom::widget::TrayPanel;
+#else
 // ============================================================================
 // Taskbar windows and their XAML (CTaskBand::GetTaskbarHost)
 // ============================================================================
@@ -784,18 +580,13 @@ bool IsSecondary(HWND hwnd) {
 
 std::vector<HWND> Taskbars() {
     std::vector<HWND> list;
-    EnumWindows(
-        [](HWND hwnd, LPARAM param) -> BOOL {
-            wchar_t cls[32];
+    for (PCWSTR cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
+        HWND hwnd = nullptr;
+        while ((hwnd = FindWindowExW(nullptr, hwnd, cls, nullptr))) {
             DWORD pid = 0;
-            if (GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId() &&
-                GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) &&
-                (_wcsicmp(cls, L"Shell_TrayWnd") == 0 || _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0))
-                ((std::vector<HWND>*)param)->push_back(hwnd);
-            return TRUE;
-        },
-        (LPARAM)&list);
-    std::ranges::stable_partition(list, [](HWND h) { return !IsSecondary(h); });
+            if (GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId()) list.push_back(hwnd);
+        }
+    }
     return list;
 }
 
@@ -839,6 +630,7 @@ wux::FrameworkElement TaskbarElement(HWND hwnd) {
     return element;
 }
 
+#endif
 wux::FrameworkElement Parent(const wux::FrameworkElement& e) {
     return wuxm::VisualTreeHelper::GetParent(e).try_as<wux::FrameworkElement>();
 }
@@ -856,6 +648,7 @@ wux::FrameworkElement FindDescendant(const wux::FrameworkElement& e, F&& visit, 
     return nullptr;
 }
 
+#ifndef BLOOM_WIDGET
 // The tray's panel: icons, then the clock (NotificationCenterButton). It is a StackPanel on
 // the Windows builds whose taskbar can stand at a side and a Grid with a column for each
 // part on the ones before. Null for anything else: its layout is not known here.
@@ -874,6 +667,7 @@ wuxc::Panel TrayPanel(HWND hwnd) {
     if (!std::exchange(logged, true)) Wh_Log(L"unsupported tray panel %s", winrt::get_class_name(panel).c_str());
     return nullptr;
 }
+#endif
 
 // As a column is made (`by` 1) or taken (`by` -1) at `column` of a Grid: the children from
 // there on move with it, and one lying across it grows or shrinks.
@@ -993,84 +787,10 @@ int TaskbarSide(const TaskbarLook& look) {
 
 // ---- running work on the taskbar thread ---------------------------------------
 
-UINT RunMsg() {
-    static UINT msg = RegisterWindowMessageW(L"MonitorBrightness_Run");
-    return msg;
-}
+using bloom::tray::HoldTaskbar;
 
-// An auto-hiding taskbar stays out while the window is open on it, as it does for
-// Windows' own tray windows: the tray's hide check (timer 2, as TrayUI::_SetAutoHideTimer
-// sets it) skips its ticks then. While the taskbar is in front Windows keeps it out by
-// itself, so those ticks go on.
-constexpr UINT_PTR kTrayHideTimer = 2;
-HWND g_holdTaskbar;  // taskbar thread
-
-LRESULT CALLBACK TaskbarSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, DWORD_PTR) {
-    if (msg == WM_TIMER && wParam == kTrayHideTimer && hwnd == g_holdTaskbar && GetForegroundWindow() != hwnd)
-        return 0;
-    if (msg == RunMsg() && lParam) {
-        try {
-            (*(std::function<void()>*)lParam)();
-        } catch (...) {
-            Wh_Log(L"taskbar work failed: %08X", winrt::to_hresult());
-        }
-        return 0;
-    }
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
-}
-
-HWND g_subclassed;
-
-// Holds `taskbar` out (null lets go). Called on the taskbar thread.
-void HoldTaskbar(HWND taskbar) {
-    if (g_holdTaskbar == taskbar) return;
-    if (g_holdTaskbar && g_holdTaskbar != g_subclassed)
-        WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_holdTaskbar, TaskbarSubclass);
-    g_holdTaskbar = nullptr;
-    if (taskbar && (taskbar == g_subclassed ||
-                    WindhawkUtils::SetWindowSubclassFromAnyThread(taskbar, TaskbarSubclass, 0)))
-        g_holdTaskbar = taskbar;
-}
-
-// Runs `work` on the window's thread and waits for it.
-bool RunOn(HWND hwnd, std::function<void()> work) {
-    if (!hwnd) return false;
-    if (g_subclassed != hwnd) {
-        if (g_subclassed) WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_subclassed, TaskbarSubclass);
-        g_subclassed = nullptr;
-        if (!WindhawkUtils::SetWindowSubclassFromAnyThread(hwnd, TaskbarSubclass, 0)) return false;
-        g_subclassed = hwnd;
-    }
-    SendMessageW(hwnd, RunMsg(), 0, (LPARAM)&work);
-    return true;
-}
-
-winrt::Windows::System::DispatcherQueue g_queue{nullptr};  // the taskbar thread's, set there
-
-// Runs `work` on the taskbar thread later, from any thread.
-bool Post(std::function<void()> work) {
-    auto queue = g_queue;
-    if (g_unloading || !queue) return false;
-    g_pending++;
-    bool queued = false;
-    try {
-        queued = queue.TryEnqueue([work = std::move(work)]() mutable {
-            // What the work holds is let go of before the count drops, so Wh_ModUninit never
-            // returns while a destructor in this DLL is still to run on the taskbar thread.
-            if (auto run = std::move(work); !g_unloading) {
-                try {
-                    run();
-                } catch (...) {
-                    Wh_Log(L"posted work failed: %08X", winrt::to_hresult());
-                }
-            }
-            g_pending--;
-        });
-    } catch (...) {
-    }
-    if (!queued) g_pending--;
-    return queued;
-}
+// Work posted to the taskbar thread, and the last run on it before the DLL goes.
+[[clang::no_destroy]] bloom::TaskbarThread g_thread{g_unloading};
 
 // ============================================================================
 // Hardware: one worker thread owns every monitor handle, DDC/CI call and WMI call
@@ -1090,28 +810,40 @@ constexpr UINT_PTR kTimerRescan = 1;
 constexpr PCWSTR kWorkerClass = L"Bloom.Addon.brightness.Worker";
 
 std::atomic<HWND> g_workerWnd;
+std::atomic<bool> g_scanPosted;
 HANDLE g_workerThread;
 
-// Writes waiting for the worker: only the newest value per monitor and kind survives.
+// Writes waiting for the worker: only the newest value per monitor and kind survives. They are
+// numbered in the order they are asked for, so that a reading taken before one was written can be
+// told from one taken after it.
 std::mutex g_writeLock;
 std::map<std::pair<std::wstring, int>, int> g_writes;
+uint64_t g_lastWrite = 0;  // the newest one's number; under g_writeLock
 std::atomic<bool> g_writePosted;
 
-void QueueWrite(const std::wstring& id, What what, int value) {
+// Returns the write's number.
+uint64_t QueueWrite(const std::wstring& id, What what, int value) {
+    uint64_t number;
     {
         std::lock_guard lock(g_writeLock);
         g_writes[{id, int(what)}] = value;
+        number = ++g_lastWrite;
     }
-    if (g_writePosted.exchange(true)) return;
+    if (g_writePosted.exchange(true)) return number;
     HWND w = g_workerWnd;
     if (!w || !PostMessageW(w, kMsgWrite, 0, 0)) g_writePosted = false;
+    return number;
 }
 
 void RequestScan() {
-    if (HWND w = g_workerWnd) PostMessageW(w, kMsgScan, 0, 0);
+    HWND w = g_workerWnd;
+    if (!w || g_scanPosted.exchange(true)) return;
+    if (!PostMessageW(w, kMsgScan, 0, 0)) g_scanPosted = false;
 }
 
-void OnMonitors(std::vector<MonView> list, uint64_t readAt);  // taskbar thread
+// On the taskbar thread. `written` is the number of the last write the monitors had been given when
+// the scan began to read them.
+void OnMonitors(std::vector<MonView> list, uint64_t written);
 
 struct HwMon {
     std::wstring id, name;
@@ -1122,7 +854,9 @@ struct HwMon {
     DWORD max = 100, cmax = 100;
     int pct = -1, contrast = -1;
 };
-std::vector<HwMon> w_mons;  // worker thread only
+// Worker thread only.
+std::vector<HwMon> w_mons;
+uint64_t w_written = 0;  // the number of the last write taken from g_writes
 
 // ---- WMI, only for a built-in panel ---------------------------------------------
 
@@ -1327,8 +1061,16 @@ void Scan() {
     auto targets = DisplayTargets();
     int number = 0;
     for (auto& f : found) {
+#ifdef BLOOM_WIDGET
+        // A scan dropped the old handles. Reacquire them for any outstanding restore.
+        if (g_unloading) {
+            std::lock_guard lock(g_writeLock);
+            if (g_writes.empty()) break;
+        }
+#else
         if (g_unloading) break;
-        HwMon m;
+#endif
+        HwMon& m = w_mons.emplace_back();
         m.rc = f.rc;
         m.primary = f.primary;
         for (auto& t : targets) {
@@ -1355,25 +1097,27 @@ void Scan() {
             ReadDdc(m);
         }
         if (m.name.empty()) m.name = Format(T(L"모니터 %d", L"Monitor %d"), number);
-        w_mons.push_back(std::move(m));
     }
 }
 
-void Publish(uint64_t readAt) {
+void Publish() {
     std::vector<MonView> list;
     for (auto& m : w_mons) list.push_back({m.id, m.name, m.internal, m.ok, m.contrastOk, m.pct, m.contrast});
-    Post([list = std::move(list), readAt]() mutable { OnMonitors(std::move(list), readAt); });
+    g_thread.Post([list = std::move(list), written = w_written]() mutable { OnMonitors(std::move(list), written); });
 }
 
 // Slider changes still queued reach the hardware before the scan reads it, so a scan asked for before
-// the slider moved cannot publish the old value over the new one. Before the first scan there is
-// nothing to write to; the queued changes wait for their own message.
+// the slider moved cannot publish the old value over the new one. One made while the scan runs is
+// written after it and has a number past w_written, by which OnMonitors keeps it. Before the first
+// scan there is nothing to write to; the queued changes wait for their own message.
 void DoWrites();
-void ScanAndPublish() {
-    uint64_t readAt = GetTickCount64();
+void ScanAndPublish() try {
     if (!w_mons.empty()) DoWrites();
     Scan();
-    Publish(readAt);
+    Publish();
+} catch (...) {
+    CloseMonitors();
+    Wh_Log(L"monitor scan failed: %08X", winrt::to_hresult());
 }
 
 void DoWrites() {
@@ -1382,9 +1126,15 @@ void DoWrites() {
     {
         std::lock_guard lock(g_writeLock);
         writes.swap(g_writes);
+        w_written = g_lastWrite;
     }
     for (auto& [key, value] : writes) {
+#ifdef BLOOM_WIDGET
+        // A close can arrive in the middle of a hardware call. Finish queued level restores.
+        if (g_unloading && What(key.second) != What::kBrightness) continue;
+#else
         if (g_unloading) return;
+#endif
         auto it = std::ranges::find_if(w_mons, [&](auto& m) { return m.id == key.first; });
         if (it == w_mons.end() || !it->ok) continue;
         HwMon& m = *it;
@@ -1409,13 +1159,20 @@ void DoWrites() {
 LRESULT CALLBACK WorkerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case kMsgScan:
+            g_scanPosted = false;
             ScanAndPublish();
             return 0;
         case kMsgWrite:
             DoWrites();
             return 0;
         case kMsgScreenOff:
+#ifdef BLOOM_WIDGET
+            if (!bloom::widget::screenOffRequested.exchange(false) || g_unloading) return 0;
+#endif
             Sleep(500);  // the click that asked for it must not wake the screens again
+#ifdef BLOOM_WIDGET
+            if (g_unloading) return 0;
+#endif
             DefWindowProcW(hwnd, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
             return 0;
         case WM_DISPLAYCHANGE:
@@ -1456,7 +1213,11 @@ DWORD WINAPI WorkerMain(void*) {
         g_workerWnd = hwnd;
         if (!g_unloading) ScanAndPublish();
         MSG msg;
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+        while (!g_unloading && GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+#ifdef BLOOM_WIDGET
+        if (g_unloading) DoWrites();
+#endif
+        if (g_workerWnd) DestroyWindow(hwnd);
     } else {
         Wh_Log(L"worker window not created: %u", GetLastError());
     }
@@ -1474,7 +1235,6 @@ void StartWorker() {
 
 void StopWorker() {
     if (!g_workerThread) return;
-    for (int i = 0; i < 100 && !g_workerWnd && WaitForSingleObject(g_workerThread, 0) == WAIT_TIMEOUT; i++) Sleep(10);
     if (HWND w = g_workerWnd) PostMessageW(w, WM_CLOSE, 0, 0);
     // A DDC/CI call in flight finishes first; a monitor that never answers leaves the thread
     // here, and the runtime then keeps the mod loaded rather than freeing code in use.
@@ -1491,7 +1251,8 @@ struct Mon {
     std::wstring id, name;
     bool internal = false, ok = false, contrastOk = false;
     int hw = -1, value = -1, contrast = -1;  // value: the window's 0..100 within the range
-    uint64_t changedAt = 0;                  // GetTickCount64 of the last change made here
+    // The numbers of the last writes made here (QueueWrite), 0 once a scan has read past them.
+    uint64_t valueWrite = 0, contrastWrite = 0;
 };
 std::vector<Mon> g_mons;
 bool g_scanned = false;
@@ -1536,12 +1297,11 @@ int PillNumber() {
 void SetValue(Mon& m, int value) {
     m.value = std::clamp(value, 0, 100);
     m.hw = ToHw(m, m.value);
-    m.changedAt = GetTickCount64();
-    QueueWrite(m.id, What::kBrightness, m.hw);
+    m.valueWrite = QueueWrite(m.id, What::kBrightness, m.hw);
 }
 
 void PaintWidgets(bool force = false);
-void RefreshMain();
+void RefreshMain(bool glide = false);
 void Undim();
 void FollowChange(const Mon& m);
 
@@ -1574,15 +1334,14 @@ void StepAll(int delta) {
         FollowChange(m);
     }
     PaintWidgets();
-    RefreshMain();
+    RefreshMain(true);
 }
 
 void ChangeContrast(const std::wstring& id, int value) {
     for (auto& m : g_mons) {
         if (m.id != id || !m.contrastOk) continue;
         m.contrast = std::clamp(value, 0, 100);
-        m.changedAt = GetTickCount64();
-        QueueWrite(m.id, What::kContrast, m.contrast);
+        m.contrastWrite = QueueWrite(m.id, What::kContrast, m.contrast);
     }
 }
 
@@ -1592,20 +1351,15 @@ void ChangeContrast(const std::wstring& id, int value) {
 
 // 25:18, the same box as the memory-clean add-on's RAM module next to it.
 constexpr double kW = 25, kH = 18;
-constexpr double kBodyX = 1.15, kBodyY = 0.95, kBodyW = kW - 2.3, kBodyH = 12.6, kRadius = 3.2, kStroke = 1.3;
+constexpr double kBodyX = 1.15, kBodyY = 0.95, kBodyW = kW - 2.3, kBodyH = 13.3, kRadius = 3.2, kStroke = 1.3;
 constexpr double kNeckW = 2.8, kBaseW = 10, kBaseH = 1.3, kBaseY = kH - 1.45;
-constexpr PCWSTR kFont = L"Segoe UI, Malgun Gothic";  // Bloom's own pair
-
-winrt::Windows::UI::Text::FontWeight Weight(int weight) {
-    return {uint16_t(weight)};
-}
 
 // The ink of bold Segoe UI text, from DirectWrite: x from the text's left edge, y from
 // its baseline (up is negative), and where the baseline sits under the line's top.
 struct InkBox {
     double left, top, right, bottom, baseline;
 };
-// The widget shows few texts (a number, in one of two sizes), so each is measured once and
+// The widget shows few texts, so each is measured once and
 // kept by text and size; a measuring that failed is not kept. Taskbar thread.
 constexpr size_t kInkKept = 256;
 std::optional<InkBox> MeasureInk(const std::wstring& s, double size) {
@@ -1645,16 +1399,21 @@ void PlaceInk(const wuxc::TextBlock& text, double cx, double cy, double units = 
     double baseline = text.BaselineOffset() > 0 ? text.BaselineOffset() : ink->baseline;
     auto root = text.XamlRoot();
     double px = units * (root && root.RasterizationScale() > 0 ? root.RasterizationScale() : 1.0);
-    double drop = std::ceil(baseline * px - 0.01);  // whole pixels from the top to the drawn baseline
+    double drop = std::ceil(baseline * px - 0.01);    // whole pixels from the top to the drawn baseline
     double goal = cy - (ink->top + ink->bottom) / 2;  // the baseline that centres the ink
     wuxc::Canvas::SetLeft(text, cx - (ink->left + ink->right) / 2);
     wuxc::Canvas::SetTop(text, std::round(goal * px - drop) / px);
+    ui::FitWidgetNumber(text, ink->left, ink->right);
+}
+
+std::wstring NumberWords(int value) {
+    return value < 0 ? std::wstring(L"–") : std::to_wstring(value);
 }
 
 // One drawing of the icon.
 struct MonIcon {
     wuxc::Canvas canvas{nullptr};
-    wuxs::Rectangle body{nullptr}, fill{nullptr}, neck{nullptr}, base{nullptr};
+    wuxs::Rectangle body{nullptr}, neck{nullptr}, base{nullptr};
     wuxc::TextBlock text{nullptr};
     wux::FrameworkElement::Loaded_revoker loaded;
 
@@ -1662,16 +1421,13 @@ struct MonIcon {
         canvas = wuxc::Canvas();
         canvas.Width(kW);
         canvas.Height(kH);
-        fill = wuxs::Rectangle();
         body = wuxs::Rectangle();
-        for (auto* r : {&fill, &body}) {
-            r->Width(kBodyW);
-            r->Height(kBodyH);
-            r->RadiusX(kRadius);
-            r->RadiusY(kRadius);
-            wuxc::Canvas::SetLeft(*r, kBodyX);
-            wuxc::Canvas::SetTop(*r, kBodyY);
-        }
+        body.Width(kBodyW);
+        body.Height(kBodyH);
+        body.RadiusX(kRadius);
+        body.RadiusY(kRadius);
+        wuxc::Canvas::SetLeft(body, kBodyX);
+        wuxc::Canvas::SetTop(body, kBodyY);
         body.StrokeThickness(kStroke);
         double neckTop = kBodyY + kBodyH - kStroke / 2;
         neck = wuxs::Rectangle();
@@ -1686,12 +1442,12 @@ struct MonIcon {
         base.RadiusY(kBaseH / 2);
         wuxc::Canvas::SetLeft(base, kW / 2 - kBaseW / 2);
         wuxc::Canvas::SetTop(base, kBaseY - kBaseH / 2);
-        canvas.Children().Append(fill);
         canvas.Children().Append(neck);
         canvas.Children().Append(base);
         canvas.Children().Append(body);
         text = wuxc::TextBlock();
-        text.FontFamily(wuxm::FontFamily(kFont));
+        text.IsTextScaleFactorEnabled(false);  // part of the fixed-size glyph measured by DirectWrite
+        text.FontFamily(wuxm::FontFamily(ui::kFont));
         text.FontWeight(winrt::Windows::UI::Text::FontWeights::Bold());
         canvas.Children().Append(text);
         // The pixel grid is known once the icon is on a taskbar.
@@ -1700,18 +1456,14 @@ struct MonIcon {
 
     static void PlaceText(const wuxc::TextBlock& t) { PlaceInk(t, kBodyX + kBodyW / 2, kBodyY + kBodyH / 2); }
 
-    // The screen fills as bright as the monitor is.
-    void Paint(int value, const Palette& c) {
-        auto brush = Brush(c.fg);
+    // Keep the digits on a single ground; the level is drawn below the monitor.
+    void Paint(int value, uint32_t ink) {
+        auto brush = ui::Brush(ink);
         body.Stroke(brush);
         neck.Fill(brush);
         base.Fill(brush);
-        fill.Fill(Brush(WithAlpha(c.fg, 0x40)));
-        wuxm::RectangleGeometry clip;
-        clip.Rect({0, 0, float(kBodyW * std::clamp(value, 0, 100) / 100.0), float(kBodyH)});
-        fill.Clip(clip);
-        text.Text(value < 0 ? std::wstring(L"–") : std::to_wstring(value));
-        text.FontSize(value >= 100 ? 7.8 : 10);
+        text.Text(NumberWords(value));
+        text.FontSize(10);
         text.Foreground(brush);
         PlaceText(text);
     }
@@ -1719,19 +1471,23 @@ struct MonIcon {
 
 struct Widget {
     HWND taskbar = nullptr;
-    wuxc::Grid root{nullptr};
+    wuxc::Grid root{nullptr};     // as tall as the tray's own icons, so a press at the screen's edge lands on it
+    wuxc::Border plate{nullptr};  // lit in it under the pointer
+    wuxc::Button button{nullptr};
+    wuxc::Border rail{nullptr};
+    ui::Bar level;
     MonIcon icon;
     int shown = -2;
-    const Palette* palette = nullptr;
-    double scale = 0;  // the pixel grid the number was placed on
-    std::wstring tip;  // the tooltip and name as last set
+    const bloom::Look* look = nullptr;  // painted with
+    double scale = 0;                   // the pixel grid the number was placed on
+    std::wstring tip;                   // the tooltip and name as last set
     bool hover = false, fitted = false;
     bool column = false;  // fitted to a tray that is a column
-    int wheel = 0;  // part of a notch not yet used
+    int wheel = 0;        // part of a notch not yet used
     // XAML may keep the root after it leaves the tray; its handlers live in this DLL.
     wux::UIElement::PointerEntered_revoker entered;
     wux::UIElement::PointerExited_revoker exited;
-    wux::UIElement::Tapped_revoker tapped;
+    ui::Handlers clicks;
     wux::UIElement::PointerWheelChanged_revoker wheeled;
 };
 std::vector<std::unique_ptr<Widget>> g_widgets;  // taskbar thread
@@ -1743,7 +1499,7 @@ void TogglePanel(Widget& w);
 // the same way, so the two are kept alike.
 
 // A tray that stacks its parts in a column, as the taskbar's does at a screen's side.
-bool InColumn(const wux::FrameworkElement& tray) {
+bool IsColumn(const wux::FrameworkElement& tray) {
     auto stack = tray.try_as<wuxc::StackPanel>();
     return stack && stack.Orientation() == wuxc::Orientation::Vertical;
 }
@@ -1753,11 +1509,15 @@ bool InColumn(const wux::FrameworkElement& tray) {
 // icons stand on one pitch.
 constexpr double kColumnCell = 32;
 
-// In a row, height and corners of the tray's own icons, so the hover box lines up with theirs.
+// The tallest a plate under the pointer is: that of the app buttons beside the tray.
+constexpr double kPlateMost = 40;
+
+// In a row, the height of the tray's own icons, so the hover box lines up with theirs.
 bool FitToTray(Widget& w, const wuxc::Panel& tray) {
-    w.column = InColumn(tray);
+    w.column = IsColumn(tray);
     if (w.column) {
         w.root.Height(kColumnCell);
+        w.plate.Height(kColumnCell);
         return true;
     }
     auto icon = FindDescendant(
@@ -1771,18 +1531,10 @@ bool FitToTray(Widget& w, const wuxc::Panel& tray) {
     if (!icon) return false;
     auto grid = FindDescendant(icon, [](auto& e) { return e.Name() == L"ContainerGrid"; }, 2).try_as<wuxc::Grid>();
     double height = grid && grid.ActualHeight() > 0 ? grid.ActualHeight() : icon.ActualHeight();
-    wux::CornerRadius radius = grid ? grid.CornerRadius() : wux::CornerRadius{};
-    if (radius.TopLeft <= 0)
-        if (auto control = icon.try_as<wuxc::Control>()) radius = control.CornerRadius();
     if (height < 16 || height > 64) return false;
     w.root.Height(height);
-    if (radius.TopLeft > 0) w.root.CornerRadius(radius);
+    w.plate.Height(std::min(height, kPlateMost));
     return true;
-}
-
-// The tray icons' hover: Windows' subtle fill, by the taskbar's own theme.
-uint32_t TrayHover(const wux::FrameworkElement& e) {
-    return e.ActualTheme() == wux::ElementTheme::Light ? 0x09000000 : 0x0FFFFFFF;
 }
 
 // Opens the window on the screen's side of a taskbar along the monitor's left (side -1) or right
@@ -1821,8 +1573,9 @@ void ShowFlyoutBeside(Widget& w, const wuxc::Flyout& flyout, const TaskbarLook& 
 // Opens the window over the widget, or under it when the taskbar is at the top, kGap clear
 // of the taskbar's edge rather than of the widget in its middle: the widget's distance to
 // that edge is measured in the taskbar's XAML root. Sideways it is centred on the widget but
-// kept kGap inside the monitor, as Windows' tray windows are near the screen's corner.
-void ShowFlyout(Widget& w, const wuxc::Flyout& flyout) {
+// kept kGap inside the monitor, as Windows' tray windows are near the screen's corner, counted
+// with the `widest` it gets, so it stays in its place when another page is wider.
+void ShowFlyout(Widget& w, const wuxc::Flyout& flyout, double widest) {
     auto look = LookAtTaskbar(w.taskbar);
     if (int side = TaskbarSide(look)) {
         ShowFlyoutBeside(w, flyout, look, side);
@@ -1839,10 +1592,9 @@ void ShowFlyout(Widget& w, const wuxc::Flyout& flyout) {
             RECT bar{};
             MONITORINFO mi{sizeof(mi)};
             double scale = root.RasterizationScale();
-            auto content = flyout.Content().try_as<wux::FrameworkElement>();
-            if (content && scale > 0 && GetWindowRect(w.taskbar, &bar) &&
+            if (scale > 0 && GetWindowRect(w.taskbar, &bar) &&
                 GetMonitorInfoW(MonitorFromWindow(w.taskbar, MONITOR_DEFAULTTONEAREST), &mi)) {
-                double center = bar.left / scale + box.X + box.Width / 2, half = content.Width() / 2;
+                double center = bar.left / scale + box.X + box.Width / 2, half = widest / 2;
                 double left = mi.rcMonitor.left / scale + kGap, right = mi.rcMonitor.right / scale - kGap;
                 if (center + half > right) shift = right - (center + half);
                 if (center + shift - half < left) shift = left - (center - half);
@@ -1880,21 +1632,41 @@ double GridOf(const Widget& w) {
 void ShowTip(Widget& w) {
     std::wstring tip = Tip();
     if (tip == w.tip) return;
-    wuxc::ToolTipService::SetToolTip(w.root, box_value(tip));
-    wux::Automation::AutomationProperties::SetName(w.root, tip);
+    ui::SetTip(w.button, tip);
     w.tip = std::move(tip);
+#ifdef BLOOM_WIDGET
+    bloom::widget::Invalidate();
+#endif
 }
 
 void PaintWidget(Widget& w, bool force) {
-    const Palette& c = PaletteFor(w.root);
+    const bloom::Look& look = LookOf(DarkOn(w.root));
     int number = PillNumber();
-    if (!force && w.shown == number && w.palette == &c) return;
+    double grid = GridOf(w);
+#ifdef BLOOM_WIDGET
+    // A second monitor can change without changing the first monitor's tray number.
+    if (!force && w.shown == number && w.look == &look && w.scale == grid) return ShowTip(w);
+#else
+    if (!force && w.shown == number && w.look == &look && w.scale == grid) return;
+#endif
+    if (force || w.look != &look) {
+        auto ink = g_tones[look.dark].accent;
+        w.level = ui::WidgetLevel(look, ink, kW);
+        w.rail.Child(w.level.root);
+        ui::FocusRing(w.button, look, bloom::Corner(look, float(w.plate.Height())), 0);
+    }
+    w.rail.Visibility(number < 0 ? wux::Visibility::Collapsed : wux::Visibility::Visible);
+    w.level.Set(number / 100.0);
     w.shown = number;
-    w.palette = &c;
-    w.scale = GridOf(w);
-    w.icon.Paint(number, c);
-    w.root.Background(Brush(w.hover ? TrayHover(w.root) : 0));
+    w.look = &look;
+    w.scale = grid;
+    w.icon.Paint(number, bloom::BarInkOf(look).text);
+    w.plate.CornerRadius(ui::Round(bloom::Corner(look, float(w.plate.Height()))));
+    w.plate.Background(ui::Brush(w.hover ? look.plane1 : 0));
     ShowTip(w);
+#ifdef BLOOM_WIDGET
+    bloom::widget::Invalidate();
+#endif
 }
 
 void PaintWidgets(bool force) {
@@ -1903,14 +1675,11 @@ void PaintWidgets(bool force) {
 
 // The mouse came over the widget or left it. Only the fill behind the icon changes, and the
 // tooltip when another monitor's number did; the icon is drawn again only if what it shows
-// (the number, the palette, the pixel grid) is no longer what was drawn.
+// (the number, the look, the pixel grid) is no longer what was drawn.
 void HoverWidget(Widget& w, bool hover) {
     w.hover = hover;
-    if (w.shown != PillNumber() || w.palette != &PaletteFor(w.root) || w.scale != GridOf(w)) {
-        PaintWidget(w, true);
-        return;
-    }
-    w.root.Background(Brush(hover ? TrayHover(w.root) : 0));
+    w.plate.Background(ui::Brush(hover ? LookOf(DarkOn(w.root)).plane1 : 0));
+    PaintWidget(w, false);
     ShowTip(w);
 }
 
@@ -1920,21 +1689,33 @@ std::unique_ptr<Widget> BuildWidget(HWND taskbar) {
     w->root = wuxc::Grid();
     w->root.Name(kWidgetName);
     w->root.Height(32);
-    w->root.Padding({6, 0, 6, 0});
     w->root.Margin({2, 0, 2, 0});
-    w->root.CornerRadius({4, 4, 4, 4});
     w->root.VerticalAlignment(wux::VerticalAlignment::Center);
-    w->root.Background(Brush(0));
+    w->root.Background(ui::Brush(0));
+    w->plate = wuxc::Border();
+    w->plate.VerticalAlignment(wux::VerticalAlignment::Center);
+    w->plate.Height(32);
+    w->root.Children().Append(w->plate);
     w->icon.Build();
-    w->icon.canvas.VerticalAlignment(wux::VerticalAlignment::Center);
-    w->root.Children().Append(w->icon.canvas);
+    w->rail = wuxc::Border();
+    w->rail.Width(kW);
+    w->rail.Margin({0, ui::kWidgetGap, 0, 0});
+    auto content = ui::VStack(0);
+    content.Background(ui::Brush(0));
+    content.Children().Append(w->icon.canvas);
+    content.Children().Append(w->rail);
+    wuxc::Viewbox fit;
+    fit.StretchDirection(wuxc::StretchDirection::DownOnly);
+    fit.VerticalAlignment(wux::VerticalAlignment::Center);
+    fit.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    fit.Margin({6, 0, 6, 0});
+    fit.Child(content);
+    w->button = ui::impl::Plain<wuxc::Button>(w->clicks, LookOf(DarkOn(nullptr)), fit, 0);
+    w->root.Children().Append(w->button);
     Widget* raw = w.get();
     w->entered = w->root.PointerEntered(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, true); });
     w->exited = w->root.PointerExited(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, false); });
-    w->tapped = w->root.Tapped(winrt::auto_revoke, [raw](auto&&, wux::Input::TappedRoutedEventArgs const& args) {
-        args.Handled(true);
-        TogglePanel(*raw);
-    });
+    ui::OnClick(w->clicks, w->button, [raw] { TogglePanel(*raw); });
     w->wheeled = w->root.PointerWheelChanged(winrt::auto_revoke, [raw](auto&&, wux::Input::PointerRoutedEventArgs const& args) {
         args.Handled(true);
         int notches = Notches(raw->wheel, args.GetCurrentPoint(raw->root).Properties().MouseWheelDelta());
@@ -1951,10 +1732,13 @@ void RemoveWidget(Widget& w) {
 void DropWidget(Widget& w) {
     w.entered.revoke();
     w.exited.revoke();
-    w.tapped.revoke();
+    w.clicks.clear();
     w.wheeled.revoke();
-    w.icon.loaded.revoke();
-    RemoveWidget(w);
+    try {
+        RemoveWidget(w);
+    } catch (...) {
+        Wh_Log(L"widget not taken off the tray: %08X", winrt::to_hresult());
+    }
 }
 
 // Every taskbar gets one; ones whose tray was rebuilt go in again.
@@ -1967,11 +1751,13 @@ void PlaceWidgets() {
     });
     for (HWND hwnd : taskbars) {
         auto it = std::ranges::find_if(g_widgets, [&](auto& w) { return w->taskbar == hwnd; });
-        if (it != g_widgets.end() && Parent((*it)->root) && (*it)->root.IsLoaded()) {
+        auto parent = it != g_widgets.end() ? Parent((*it)->root) : nullptr;
+        if (parent && (*it)->root.IsLoaded()) {
             // Fitted again when the taskbar turned between a row and a column.
-            if (auto tray = Parent((*it)->root).try_as<wuxc::Panel>();
-                tray && (!(*it)->fitted || InColumn(tray) != (*it)->column))
+            if (auto tray = parent.try_as<wuxc::Panel>(); tray && (!(*it)->fitted || IsColumn(tray) != (*it)->column)) {
                 (*it)->fitted = FitToTray(**it, tray);
+                PaintWidget(**it, true);
+            }
             continue;
         }
         auto tray = TrayPanel(hwnd);
@@ -1994,811 +1780,198 @@ void PlaceWidgets() {
 }
 
 // ============================================================================
-// Parts in Bloom's design: buttons, segments, switch, number box, panels, row slider
+// Levels to turn: a slider and its number
 // ============================================================================
 
-constexpr double kWidth = 348;
-constexpr double kInner = 326;  // the window's 348 less its border and padding
-constexpr double kDewInner = kWidth - 2 * (kDewGap + 1);  // 이슬: less the line round it and kDewGap
-constexpr double kTrack = kInner - 24;
-
-const Palette* g_c = &kDark;  // the palette the open window is drawn with
-
-constexpr PCWSTR kGlyphMonitor = L"\uE7F4", kGlyphLaptop = L"\uE7F8", kGlyphLink = L"\uE71B",
-                 kGlyphPower = L"\uE7E8", kGlyphSettings = L"\uE713", kGlyphBack = L"\uE72B",
-                 kGlyphDown = L"\uE70D", kGlyphUp = L"\uE70E", kGlyphContrast = L"\uE7A1", kGlyphIdle = L"\uE708",
+constexpr PCWSTR kGlyphMonitor = L"\uE7F4", kGlyphLaptop = L"\uE7F8", kGlyphLink = L"\uE71B", kGlyphPower = L"\uE7E8",
+                 kGlyphSettings = L"\uE713", kGlyphMore = L"\uE712", kGlyphIdle = L"\uE708", kGlyphKeys = L"\uE765",
                  kGlyphView = L"\uE890", kGlyphHide = L"\uED1A", kGlyphSun = L"\uE706";
 
-wuxc::TextBlock Text(const std::wstring& s, double size, uint32_t color, int weight = 400) {
-    wuxc::TextBlock t;
-    t.Text(s);
-    t.FontFamily(wuxm::FontFamily(kFont));
-    t.FontSize(size);
-    t.Foreground(Brush(color));
-    if (weight != 400) t.FontWeight(Weight(weight));
-    t.TextTrimming(wux::TextTrimming::CharacterEllipsis);
-    t.VerticalAlignment(wux::VerticalAlignment::Center);
-    return t;
-}
-
-wuxc::TextBlock Wrapped(const std::wstring& s, double size, uint32_t color) {
-    auto t = Text(s, size, color);
-    t.TextWrapping(wux::TextWrapping::Wrap);
-    t.TextTrimming(wux::TextTrimming::None);
-    return t;
-}
-
-// A glyph from Segoe Fluent Icons (Segoe MDL2 Assets on older systems).
-wuxc::TextBlock Glyph(PCWSTR glyph, double size, uint32_t color) {
-    wuxc::TextBlock t;
-    t.Text(glyph);
-    t.FontFamily(wuxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
-    t.FontSize(size);
-    t.Foreground(Brush(color));
-    t.VerticalAlignment(wux::VerticalAlignment::Center);
-    t.HorizontalAlignment(wux::HorizontalAlignment::Center);
-    return t;
-}
-
-wuxc::Border Box(double radius, uint32_t background) {
-    wuxc::Border b;
-    b.CornerRadius({radius, radius, radius, radius});
-    b.Background(Brush(background));
-    return b;
-}
-
-// 이슬: a line along the top of `b` that follows its corners, the light on a raised face or
-// the shade in a groove. The fill lies under the line, and the child stays where it was.
-void TopLine(const wuxc::Border& b, uint32_t color) {
-    b.BorderThickness({0, 1, 0, 0});
-    b.BorderBrush(Brush(color));
-    b.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
-    if (auto child = b.Child().try_as<wux::FrameworkElement>()) {
-        auto margin = child.Margin();
-        margin.Top -= 1;
-        child.Margin(margin);
-    }
-}
-
-// 이슬: a raised face, a button on a module or on the glass. The dark theme's has the light
-// along its top. The light theme's is white on a module that is nearly white, where that
-// light would not show, so a faint line goes round it instead.
-void Raise(const wuxc::Border& b, const DewInk& d) {
-    if (!d.ctlRing) {
-        TopLine(b, d.lit);
-        return;
-    }
-    b.BorderThickness({1, 1, 1, 1});
-    b.BorderBrush(Brush(d.ctlRing));
-    b.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
-}
-
-// A brush that runs down an element through `stops`: where (0 its top, 1 its bottom) and the colour there.
-wuxm::LinearGradientBrush Downward(std::initializer_list<std::pair<double, uint32_t>> stops) {
-    wuxm::LinearGradientBrush brush;
-    brush.StartPoint({0, 0});
-    brush.EndPoint({0, 1});
-    for (auto [at, argb] : stops) {
-        wuxm::GradientStop stop;
-        stop.Offset(at);
-        stop.Color(Brush(argb).Color());
-        brush.GradientStops().Append(stop);
-    }
-    return brush;
-}
-
-wuxc::StackPanel HStack(double spacing) {
-    wuxc::StackPanel s;
-    s.Orientation(wuxc::Orientation::Horizontal);
-    s.Spacing(spacing);
-    return s;
-}
-
-wuxc::StackPanel VStack(double spacing) {
-    wuxc::StackPanel s;
-    s.Spacing(spacing);
-    return s;
-}
-
-// Columns: > 0 pixels, 0 auto, < 0 star.
-wuxc::Grid Columns(std::initializer_list<double> widths, double spacing) {
-    wuxc::Grid g;
-    g.ColumnSpacing(spacing);
-    for (double w : widths) {
-        wuxc::ColumnDefinition col;
-        col.Width(w > 0 ? wux::GridLength{w, wux::GridUnitType::Pixel}
-                  : w == 0 ? wux::GridLengthHelper::Auto()
-                           : wux::GridLength{-w, wux::GridUnitType::Star});
-        g.ColumnDefinitions().Append(col);
-    }
-    return g;
-}
-
-template <class E>
-E InColumn(E e, int column) {
-    wuxc::Grid::SetColumn(e, column);
-    return e;
-}
-
-// Handlers of the window's elements, revoked when the page is rebuilt or the window
-// closes: a handler holding its own element would otherwise keep it alive for good.
-std::vector<std::shared_ptr<void>> g_keep;
-
-template <class R>
-void Keep(R&& revoker) {
-    g_keep.push_back(std::make_shared<std::decay_t<R>>(std::forward<R>(revoker)));
-}
+// Handlers of the open page's elements, revoked when the page is rebuilt or the window closes.
+ui::Handlers g_keep;
 
 // Drops the page's handlers once the event that asked for it has finished.
 void ReleaseHandlers() {
     if (g_keep.empty()) return;
     auto old = std::make_shared<std::vector<std::shared_ptr<void>>>(std::move(g_keep));
     g_keep.clear();
-    if (!Post([old] { old->clear(); })) old->clear();
+    if (!g_thread.Post([old] { old->clear(); })) old->clear();
 }
 
-template <class E, class F>
-void OnClick(const E& e, F&& action) {
-    Keep(e.Tapped(winrt::auto_revoke, [action = std::forward<F>(action)](auto&&, wux::Input::TappedRoutedEventArgs const& args) {
-        args.Handled(true);
-        action();
-    }));
-}
-
-template <class E, class In, class Out>
-void OnHover(const E& e, In&& enter, Out&& leave) {
-    Keep(e.PointerEntered(winrt::auto_revoke, [enter = std::forward<In>(enter)](auto&&, auto&&) { enter(); }));
-    Keep(e.PointerExited(winrt::auto_revoke, [leave = std::forward<Out>(leave)](auto&&, auto&&) { leave(); }));
-}
-
-void SetTip(const wux::FrameworkElement& e, const std::wstring& tip) {
-    wuxc::ToolTipService::SetToolTip(e, box_value(tip));
-    wux::Automation::AutomationProperties::SetName(e, tip);
-}
-
-// ---- buttons ------------------------------------------------------------------------
-
-enum class Kind { kSolid, kGhost };
-
-struct Button {
-    wuxc::Border root{nullptr};
-    wuxc::TextBlock glyph{nullptr}, label{nullptr};
-};
-
-// Height 32 (28 small), radius 8. An empty label makes a square icon button (28, or `square`).
-// 이슬: a capsule (a circle for an icon); a solid one is a raised face with a light along its top.
-Button MakeButton(Kind kind, PCWSTR glyph, const std::wstring& label, bool small, std::function<void()> action,
-                  double square = 28) {
-    const Palette& c = *g_c;
-    Button b;
-    bool iconOnly = label.empty();
-    double height = iconOnly ? square : small ? 28 : 32;
-    b.root = Box(Corner(c, 8, height), 0);
-    b.root.Height(height);
-    if (iconOnly) b.root.Width(square);
-    else b.root.Padding({small ? 10.0 : 12.0, 0, small ? 10.0 : 12.0, 0});
-    uint32_t text = kind == Kind::kGhost ? c.muted : c.fg;
-    uint32_t bg = kind != Kind::kSolid ? 0 : c.dew ? c.dew->ctl : c.btn;
-    uint32_t hover = kind == Kind::kSolid ? (c.dew ? c.dew->ctlHover : c.btnHover) : c.dew ? c.dew->wash : Ink(c, 8);
-    b.root.Background(Brush(bg));
-    if (kind == Kind::kSolid && &c == &kLight) {
-        b.root.BorderThickness({1, 1, 1, 1});
-        b.root.BorderBrush(Brush(Ink(c, 10)));
-    }
-    auto content = HStack(6);
-    content.HorizontalAlignment(wux::HorizontalAlignment::Center);
-    content.VerticalAlignment(wux::VerticalAlignment::Center);
-    if (glyph) {
-        b.glyph = Glyph(glyph, iconOnly && square < 28 ? 11 : small ? 12 : 14, text);
-        content.Children().Append(b.glyph);
-    }
-    if (!iconOnly) {
-        b.label = Text(label, small ? 12 : 13, text, 500);
-        content.Children().Append(b.label);
-    }
-    b.root.Child(content);
-    if (c.dew && kind == Kind::kSolid) Raise(b.root, *c.dew);
-    auto root = b.root;
-    auto parts = b;
-    OnHover(
-        b.root,
-        [root, parts, hover, kind, cp = &c] {
-            root.Background(Brush(hover));
-            if (kind == Kind::kGhost) {
-                if (parts.glyph) parts.glyph.Foreground(Brush(cp->fg));
-                if (parts.label) parts.label.Foreground(Brush(cp->fg));
-            }
-        },
-        [root, parts, bg, text] {
-            root.Background(Brush(bg));
-            if (parts.glyph) parts.glyph.Foreground(Brush(text));
-            if (parts.label) parts.label.Foreground(Brush(text));
-        });
-    OnClick(b.root, std::move(action));
-    return b;
-}
-
-// An icon button that stays on: a w10 ground and the accent glyph, no lit line under it.
-// 이슬: a circle, filled with the chosen shade of the accent while on.
-wuxc::Border MakeIconToggle(PCWSTR glyph, bool on, const std::wstring& tip, std::function<void(bool)> changed) {
-    const Palette& c = *g_c;
-    auto root = Box(Corner(c, 8, 28), 0);
-    root.Width(28);
-    root.Height(28);
-    auto mark = Glyph(glyph, 14, c.muted);
-    root.Child(mark);
-    SetTip(root, tip);
-    auto state = std::make_shared<bool>(on);
-    auto hover = std::make_shared<bool>(false);
-    auto paint = [root, mark, state, hover, cp = &c] {
-        bool v = *state;
-        if (const DewInk* d = cp->dew) {
-            root.Background(Brush(v ? d->sel : *hover ? d->wash : 0));
-            mark.Foreground(Brush(v ? kOffWhite : *hover ? cp->fg : cp->muted));
-            return;
-        }
-        root.Background(Brush(v ? Ink(*cp, 10) : *hover ? Ink(*cp, 8) : 0));
-        mark.Foreground(Brush(v ? cp->accent : *hover ? cp->fg : cp->muted));
-    };
-    paint();
-    OnHover(
-        root,
-        [hover, paint] {
-            *hover = true;
-            paint();
-        },
-        [hover, paint] {
-            *hover = false;
-            paint();
-        });
-    OnClick(root, [state, paint, changed] {
-        *state = !*state;
-        paint();
-        changed(*state);
-    });
-    return root;
-}
-
-// ---- segments -------------------------------------------------------------------------
-
-struct Segment {
-    struct State {
-        std::vector<wuxc::Border> items;
-        std::vector<wuxc::TextBlock> labels;
-        int on = 0;
-    };
-    std::shared_ptr<State> s;
-    wuxc::Border root{nullptr};
-
-    // The words of an item that is not the chosen one.
-    static uint32_t Quiet(const Palette& c) { return c.dew ? c.muted : c.faint; }
-
-    void Select(int index) {
-        const Palette& c = *g_c;
-        s->on = index;
-        for (size_t i = 0; i < s->items.size(); i++) {
-            bool sel = int(i) == index;
-            s->items[i].Background(Brush(!sel ? 0 : c.dew ? c.dew->segOn : Ink(c, 15)));
-            s->labels[i].Foreground(Brush(sel ? c.fg : Quiet(c)));
-        }
-    }
-};
-
-// w5 track, radius 8, 2 inside; items radius 6, 12 px 500. 이슬: a capsule groove with capsule items.
-Segment MakeSegment(std::initializer_list<std::wstring> names, int on, std::function<void(int)> picked) {
-    const Palette& c = *g_c;
-    Segment seg;
-    seg.s = std::make_shared<Segment::State>();
-    seg.root = Box(Corner(c, 8, 28), c.dew ? c.dew->seg : Ink(c, 5));
-    seg.root.Padding({2, 2, 2, 2});
-    auto row = HStack(2);
-    int i = 0;
-    for (auto& name : names) {
-        auto item = Box(Corner(c, 6, 24), 0);
-        item.Height(24);
-        item.Padding({c.dew ? 14.0 : 10.0, 0, c.dew ? 14.0 : 10.0, 0});
-        auto label = Text(name, 12, Segment::Quiet(c), 500);
-        label.HorizontalAlignment(wux::HorizontalAlignment::Center);
-        item.Child(label);
-        row.Children().Append(item);
-        seg.s->items.push_back(item);
-        seg.s->labels.push_back(label);
-        auto state = seg.s;
-        OnHover(
-            item, [label, cp = &c] { label.Foreground(Brush(cp->fg)); },
-            [label, state, i, cp = &c] { label.Foreground(Brush(state->on == i ? cp->fg : Segment::Quiet(*cp))); });
-        OnClick(item, [seg, i, picked] {
-            auto copy = seg;
-            copy.Select(i);
-            picked(i);
-        });
-        i++;
-    }
-    seg.root.Child(row);
-    if (c.dew) TopLine(seg.root, c.dew->wellTop);
-    seg.Select(on);
-    return seg;
-}
-
-// ---- the switch: 40 x 22, lit line inside and a lit knob when on ------------------
-
-// 이슬's: a 38 x 22 capsule, the accent while on, with a knob of 18 and a shade under it. On an
-// accent too close to the knob, the knob takes the accent's glyph ink (knobOn).
-wuxc::Border MakeDewSwitch(bool on, std::function<void(bool)> changed) {
-    const Palette& c = *g_c;
-    auto track = Box(11, 0);
-    track.Width(38);
-    track.Height(22);
-    wuxc::Canvas canvas;
-    wuxs::Ellipse shade, knob;
-    for (auto* e : {&shade, &knob}) {
-        e->Width(18);
-        e->Height(18);
-        canvas.Children().Append(*e);
-    }
-    shade.Fill(Brush(c.dew->knobShade));
-    wuxc::Canvas::SetTop(shade, 3);
-    wuxc::Canvas::SetTop(knob, 2);
-    track.Child(canvas);
-    auto state = std::make_shared<bool>(on);
-    auto paint = [track, shade, knob, state, cp = &c] {
-        track.Background(Brush(*state ? cp->accent : cp->dew->off));
-        knob.Fill(Brush(*state ? cp->dew->knobOn : cp->dew->knob));
-        for (auto* e : {&shade, &knob}) wuxc::Canvas::SetLeft(*e, *state ? 18 : 2);
-    };
-    paint();
-    OnClick(track, [state, paint, changed] {
-        *state = !*state;
-        paint();
-        changed(*state);
-    });
-    return track;
-}
-
-wuxc::Border MakeSwitch(bool on, std::function<void(bool)> changed) {
-    const Palette& c = *g_c;
-    if (c.dew) return MakeDewSwitch(on, std::move(changed));
-    auto track = Box(11, 0);
-    track.Width(40);
-    track.Height(22);
-    track.BorderThickness({1, 1, 1, 1});
-    wuxc::Canvas canvas;
-    wuxs::Rectangle glowLine, line;
-    for (auto* r : {&glowLine, &line}) {
-        r->Fill(Brush(r == &line ? c.accent : WithAlpha(c.accent, 0x40)));
-        r->RadiusX(1);
-        r->RadiusY(1);
-        canvas.Children().Append(*r);
-    }
-    line.Height(2);
-    wuxc::Canvas::SetLeft(line, 6);
-    wuxc::Canvas::SetTop(line, 9);
-    glowLine.Height(6);
-    wuxc::Canvas::SetLeft(glowLine, 4);
-    wuxc::Canvas::SetTop(glowLine, 7);
-    wuxs::Ellipse halo, knob;
-    halo.Width(22);
-    halo.Height(22);
-    halo.Fill(Brush(WithAlpha(c.accent, 0x30)));
-    halo.IsHitTestVisible(false);
-    knob.Width(14);
-    knob.Height(14);
-    knob.StrokeThickness(1.5);
-    wuxc::Canvas::SetTop(halo, -1);
-    wuxc::Canvas::SetTop(knob, 3);
-    canvas.Children().Append(halo);
-    canvas.Children().Append(knob);
-    track.Child(canvas);
-    auto state = std::make_shared<bool>(on);
-    auto paint = [track, line, glowLine, halo, knob, state, cp = &c] {
-        bool v = *state;
-        track.BorderBrush(Brush(Ink(*cp, v ? 15 : 25)));
-        line.Width(v ? 18 : 0);
-        glowLine.Width(v ? 22 : 0);
-        halo.Visibility(v ? wux::Visibility::Visible : wux::Visibility::Collapsed);
-        wuxc::Canvas::SetLeft(halo, v ? 17 : -1);
-        wuxc::Canvas::SetLeft(knob, v ? 21 : 3);
-        knob.Fill(Brush(v ? cp->accent : 0));
-        knob.Stroke(Brush(v ? cp->accent : cp->faint));
-    };
-    paint();
-    track.Background(Brush(0));
-    OnClick(track, [state, paint, changed] {
-        *state = !*state;
-        paint();
-        changed(*state);
-    });
-    return track;
-}
-
-// ---- the number box: press to type, the wheel over it steps by 1 --------------------------
-
-void StyleTextBox(const wuxc::TextBox& box, const Palette& c) {
-    box.FontFamily(wuxm::FontFamily(kFont));
-    box.FontSize(12);
-    box.Padding({0, 0, 0, 0});
-    box.MinWidth(0);
-    box.MinHeight(0);
-    box.BorderThickness({0, 0, 0, 0});
-    box.VerticalAlignment(wux::VerticalAlignment::Center);
-    box.IsSpellCheckEnabled(false);
-    auto res = box.Resources();
-    for (auto [key, argb] : std::initializer_list<std::pair<PCWSTR, uint32_t>>{
-             {L"TextControlBackground", 0}, {L"TextControlBackgroundPointerOver", 0},
-             {L"TextControlBackgroundFocused", 0}, {L"TextControlBorderBrush", 0},
-             {L"TextControlBorderBrushPointerOver", 0}, {L"TextControlBorderBrushFocused", 0},
-             {L"TextControlForeground", c.fg}, {L"TextControlForegroundPointerOver", c.fg},
-             {L"TextControlForegroundFocused", c.fg},
-             {L"TextControlSelectionHighlightColor", c.dew ? c.dew->sel : c.accent}})
-        res.Insert(box_value(key), Brush(argb));
-    res.Insert(box_value(L"TextControlThemeMinHeight"), box_value(0.0));
-    res.Insert(box_value(L"TextControlThemeMinWidth"), box_value(0.0));
-    res.Insert(box_value(L"TextControlThemePadding"), XamlBox(wux::Thickness{0, 0, 0, 0}));
-    res.Insert(box_value(L"TextControlBorderThemeThickness"), XamlBox(wux::Thickness{0, 0, 0, 0}));
-}
-
-wux::Input::InputScope NumberScope() {
-    wux::Input::InputScope scope;
-    wux::Input::InputScopeName name;
-    name.NameValue(wux::Input::InputScopeNameValue::Number);
-    scope.Names().Append(name);
-    return scope;
-}
-
-// Reads the number typed into `box`, or `fallback`.
-int TypedNumber(const wuxc::TextBox& box, int fallback) {
-    std::wstring text(box.Text());
-    wchar_t* end = nullptr;
-    long v = wcstol(text.c_str(), &end, 10);
-    return end && end != text.c_str() ? int(v) : fallback;
-}
-
-// w8 field, height 28, radius 8: the number, then its unit in the faint colour. A `width`
-// gives a fixed field with the number in the middle (the range fields). 이슬: a capsule.
-wuxc::Border NumberBox(int value, int lo, int hi, PCWSTR unit, std::function<void(int)> changed, double width = 0) {
-    const Palette& c = *g_c;
-    auto field = Box(Corner(c, 8, 28), c.dew ? c.dew->field : Ink(c, 8));
-    field.Height(28);
-    field.BorderThickness({1, 1, 1, 1});
-    field.BorderBrush(Brush(0));
-    if (width) field.Width(width);
-    else field.Padding({10, 0, 10, 0});
-    auto row = HStack(3);
-    row.VerticalAlignment(wux::VerticalAlignment::Center);
-    row.HorizontalAlignment(wux::HorizontalAlignment::Center);
-    wuxc::TextBox box;
-    StyleTextBox(box, c);
-    int digits = hi >= 1000 ? 4 : hi >= 100 ? 3 : 2;
-    box.Width(7.0 * digits);
-    box.TextAlignment(width ? wux::TextAlignment::Center : wux::TextAlignment::Right);
-    box.InputScope(NumberScope());
-    box.Text(std::to_wstring(value));
-    row.Children().Append(box);
-    if (unit && *unit) row.Children().Append(Text(unit, 12, c.faint));
-    field.Child(row);
-    auto current = std::make_shared<int>(value);
-    auto set = [box, current, lo, hi, changed](int v) {
-        v = std::clamp(v, lo, hi);
-        box.Text(std::to_wstring(v));
-        if (v == *current) return;
-        *current = v;
-        changed(v);
-    };
-    auto commit = [box, current, set] { set(TypedNumber(box, *current)); };
-    OnHover(
-        field, [field, cp = &c] { field.BorderBrush(Brush(Ink(*cp, 25))); }, [field] { field.BorderBrush(Brush(0)); });
-    OnClick(field, [box] {
-        box.Focus(wux::FocusState::Programmatic);
-        box.SelectAll();
-    });
-    Keep(box.GotFocus(winrt::auto_revoke, [box](auto&&, auto&&) { box.SelectAll(); }));
-    Keep(box.LostFocus(winrt::auto_revoke, [commit](auto&&, auto&&) { commit(); }));
-    Keep(box.KeyDown(winrt::auto_revoke, [commit](auto&&, wux::Input::KeyRoutedEventArgs const& args) {
-        if (args.Key() == winrt::Windows::System::VirtualKey::Enter) {
-            args.Handled(true);
-            commit();
-        }
-    }));
-    Keep(field.PointerWheelChanged(winrt::auto_revoke, [field, current, set](auto&&, wux::Input::PointerRoutedEventArgs const& args) {
-        args.Handled(true);
-        int delta = args.GetCurrentPoint(field).Properties().MouseWheelDelta();
-        if (delta) set(*current + (delta > 0 ? 1 : -1));
-    }));
-    return field;
-}
-
-// ---- panels, rows, section heads ----------------------------------------------------------
-
-// A w5 panel, radius 12; its rows are parted by a w5 line. 이슬: a module, a lighter face
-// with a light along its top, whose line between rows stops short of its sides; without
-// `lines` the rows only stand apart.
-wuxc::Border PanelOf(const std::vector<wux::FrameworkElement>& rows, bool lines = true) {
-    const Palette& c = *g_c;
-    auto panel = Box(c.dew ? kDewModule : 12, c.dew ? c.dew->mod : Ink(c, 5));
-    auto stack = VStack(0);
-    for (size_t i = 0; i < rows.size(); i++) {
-        if (c.dew) {
-            if (i && lines) {
-                auto line = Box(0, c.dew->line);
-                line.Height(1);
-                line.Margin({12, 0, 12, 0});
-                stack.Children().Append(line);
-            }
-            stack.Children().Append(rows[i]);
-            continue;
-        }
-        wuxc::Border wrap;
-        if (i) {
-            wrap.BorderThickness({0, 1, 0, 0});
-            wrap.BorderBrush(Brush(Ink(c, 5)));
-        }
-        wrap.Child(rows[i]);
-        stack.Children().Append(wrap);
-    }
-    panel.Child(stack);
-    if (c.dew) TopLine(panel, c.dew->lit);
-    return panel;
-}
-
-// Title (13, 500) with a quieter line under it, then controls at the right.
-wuxc::Grid OptionRow(const wux::FrameworkElement& lead, const std::wstring& title, const std::wstring& sub,
-                     const std::vector<wux::FrameworkElement>& right) {
-    const Palette& c = *g_c;
-    wuxc::Grid g;
-    g.ColumnSpacing(12);
-    g.Padding({12, 8, 12, 8});
-    g.MinHeight(48);
-    int column = 0;
-    auto add = [&](const wux::FrameworkElement& e, bool star) {
-        wuxc::ColumnDefinition col;
-        col.Width(star ? wux::GridLength{1, wux::GridUnitType::Star} : wux::GridLengthHelper::Auto());
-        g.ColumnDefinitions().Append(col);
-        e.VerticalAlignment(wux::VerticalAlignment::Center);
-        wuxc::Grid::SetColumn(e, column++);
-        g.Children().Append(e);
-    };
-    if (lead) add(lead, false);
-    auto texts = VStack(1);
-    if (!title.empty()) texts.Children().Append(Text(title, 13, c.fg, 500));
-    if (!sub.empty()) texts.Children().Append(Wrapped(sub, 12, c.faint));
-    add(texts, true);
-    for (auto& e : right) add(e, false);
-    return g;
-}
-
-wuxc::Grid SectionHead(const std::wstring& title) {
-    const Palette& c = *g_c;
-    auto g = Columns({-1}, 8);
-    // 이슬 sets the title over the rows' words, which stand 12 inside their module.
-    g.Margin(c.dew ? wux::Thickness{12, 14, 12, 6} : wux::Thickness{2, 16, 2, 6});
-    g.Children().Append(Text(title, 12, c.muted, 600));
-    return g;
-}
-
-// A key cap: w8, radius 4, height 20, 11 px 500 in the muted colour. 이슬: radius kDewKey (a
-// capsule would read as a badge, not a key) and the words' own colour.
-wuxc::Border KeyCap(const std::wstring& label) {
-    const Palette& c = *g_c;
-    auto cap = Box(c.dew ? kDewKey : 4, c.dew ? c.dew->kbd : Ink(c, 8));
-    cap.Height(20);
-    cap.Padding({6, 0, 6, 0});
-    cap.Child(Text(label, 11, c.dew ? c.fg : c.muted, 500));
-    return cap;
-}
-
-// ---- the row slider: name and value on one line, a thin track, a tick at the value -------
-// 이슬: a quiet line of name and value over a thick capsule whose fill carries a glyph.
-
+// A value from 0 to 100 that is dragged, turned with the wheel, moved with the arrows or typed. It has two parts, made
+// by the functions below: the line and the number.
 struct Slider {
     struct State {
         int value = 0, wheel = 0;
-        bool dragging = false, typing = false;
-        wuxc::Border fill{nullptr}, tick{nullptr};
-        wuxc::TextBlock text{nullptr}, mark{nullptr};  // mark: 이슬's glyph in the fill
+        bool typing = false;
+        ui::LevelLine line;
+        wuxc::Grid number{nullptr};
+        wuxc::Button edit{nullptr};
+        wuxc::TextBlock text{nullptr};
         wuxc::TextBox box{nullptr};
-        bool percent = true;
-        // The track's width, and how much of it the fill has at 0: nothing, or in 이슬 its
-        // round end, which the value moves from one end of the track to the other.
-        double track = kTrack, cap = 0;
-        const Palette* c = nullptr;
         std::function<void(int)> changed;
     };
-    std::shared_ptr<State> s;
-    wuxc::StackPanel root{nullptr};
+    std::shared_ptr<State> s = std::make_shared<State>();
 
-    static void Show(State& s, int v) {
+    bool Held() const { return s->line.s && s->line.s->held; }
+
+    // While a number is typed the level goes on, and so does the box as long as the number in it
+    // is still the level's: closing it then never brings an older level back.
+    static void Show(State& s, int v, bool glide) {
+        if (s.typing && v >= 0 && v != s.value && s.box.Text() == std::to_wstring(s.value)) {
+            s.box.Text(std::to_wstring(v));
+            s.box.SelectAll();
+        }
         s.value = v;
-        double x = s.cap + (s.track - s.cap) * std::clamp(v, 0, 100) / 100.0;
-        s.fill.Width(v < 0 ? 0 : x);
-        if (s.tick) s.tick.Margin({std::clamp(x - 1, 0.0, s.track - 2), 0, 0, 0});
-        if (s.mark) s.mark.Foreground(Brush(v < 0 ? s.c->faint : s.c->dew->onAccent));
-        s.text.Text(v < 0 ? std::wstring(L"—") : s.percent ? Format(L"%d %%", v) : std::to_wstring(v));
+        s.line.Show(std::clamp(v, 0, 100), glide);
+        auto value = NumberWords(v);
+        s.text.Text(value);
+        s.edit.IsEnabled(v >= 0);
+        wux::Automation::AutomationProperties::SetItemStatus(s.edit, value + (v >= 0 ? L"%" : L""));
     }
-    void Set(int v) {
-        if (!s->dragging && !s->typing) Show(*s, v);
+    // What the monitor has now. A line that is held stands where the pointer is, whatever else changes the monitor (a
+    // hotkey, a scan): once it is let go RefreshMain comes here again.
+    void Set(int v, bool glide) const {
+        if (!Held()) Show(*s, v, glide);
+    }
+    // From the user: tells of it when it is another value.
+    static void Turn(State& s, int v) {
+        v = std::clamp(v, 0, 100);
+        if (v == s.value) return;
+        Show(s, v, false);
+        s.changed(v);
     }
 };
 
-// The value: a number, or a box to type one into after a press.
-void ValueField(Slider::State& s, const wuxc::Grid& host, double size, uint32_t color, int weight) {
-    host.Background(Brush(0));
-    s.text = Text(L"", size, color, weight);
-    s.text.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    s.box = wuxc::TextBox();
-    StyleTextBox(s.box, *s.c);
-    s.box.FontWeight(Weight(weight));
-    s.box.FontSize(size);
-    s.box.Width(30);
-    s.box.TextAlignment(wux::TextAlignment::Right);
-    s.box.InputScope(NumberScope());
-    s.box.Visibility(wux::Visibility::Collapsed);
-    host.Children().Append(s.text);
-    host.Children().Append(s.box);
-}
+// The number and its sign, at the right end of its place. A press on it opens a box to type one into; Enter or leaving
+// it takes that, Escape drops it.
+wuxc::Grid NumberOf(const Slider& slider,
+                    const bloom::Look& look,
+                    const bloom::Tones& tones,
+                    const std::wstring& name) {
+    const auto& type = look.type.level;
+    auto s = slider.s;
+    wuxc::Grid host;
+    s->number = host;
+    host.VerticalAlignment(wux::VerticalAlignment::Center);
+    host.Background(ui::Brush(0));
+    wuxc::Border edge;  // shows that it can be typed into
+    edge.Margin({-6, -4, -6, -4});
+    edge.CornerRadius(ui::Round(look.corner.key));
+    edge.BorderThickness({1, 1, 1, 1});
+    edge.IsHitTestVisible(false);
+    constexpr double kSignGap = 2;
+    auto words = ui::HStack(kSignGap);
+    words.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    s->text = ui::Figure(L"100", type);
+    words.Children().Append(s->text);
+    auto sign = ui::Unit(L"%", look.type.unit, type.size);
+    words.Children().Append(sign);
+    // Reserve the largest reading in the current font, including its percent sign.
+    words.Measure({INFINITY, INFINITY});
+    host.Width(std::ceil(words.DesiredSize().Width) + 2);
+    host.Height(std::max<double>(type.size, std::ceil(words.DesiredSize().Height)));
+    s->edit = ui::impl::Plain<wuxc::Button>(g_keep, look, words, look.corner.key);
+    // Repage restores focus by name. Keep the number distinct from its slider.
+    wux::Automation::AutomationProperties::SetName(s->edit, name + L" (%)");
+    s->box = wuxc::TextBox();
+    ui::BareTextBox(s->box, look, tones, type.size);
+    wux::Automation::AutomationProperties::SetName(s->box, name + L" (%)");
+    s->box.FontWeight({uint16_t(type.weight)});
+    s->box.CharacterSpacing(s->text.CharacterSpacing());
+    auto margin = s->text.Margin();
+    margin.Right += sign.DesiredSize().Width + kSignGap;  // the sign stays beside what is typed
+    s->box.Margin(margin);
+    s->box.TextAlignment(wux::TextAlignment::Right);
+    wux::Input::InputScope scope;
+    wux::Input::InputScopeName number;
+    number.NameValue(wux::Input::InputScopeNameValue::Number);
+    scope.Names().Append(number);
+    s->box.InputScope(scope);
+    s->box.Visibility(wux::Visibility::Collapsed);
+    host.Children().Append(edge);
+    host.Children().Append(s->edit);
+    host.Children().Append(s->box);
 
-// The default style's slider: a glyph, the name and the value, then a thin track with a tick.
-void DressSlider(Slider& sl, const wuxc::Grid& valueHost, const wuxc::Grid& track, PCWSTR glyph,
-                 const std::wstring& name, bool sub, const wux::FrameworkElement& extra) {
-    auto& s = *sl.s;
-    const Palette& c = *s.c;
-    auto top = Columns({0, -1, 0, 0}, 8);
-    top.Height(sub ? 20 : 22);
-    top.Children().Append(Glyph(glyph, 14, c.muted));
-    top.Children().Append(InColumn(Text(name, sub ? 12 : 13, sub ? c.muted : c.fg), 1));
-    ValueField(s, valueHost, sub ? 12 : 13, c.fg, 600);
-    top.Children().Append(InColumn(valueHost, 2));
-    if (extra) top.Children().Append(InColumn(extra, 3));
-    sl.root.Children().Append(top);
-
-    track.Height(14);
-    track.Width(kTrack);
-    track.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    track.Background(Brush(0));
-    auto line = Box(2, Ink(c, 8));
-    line.Height(4);
-    line.VerticalAlignment(wux::VerticalAlignment::Center);
-    s.fill = Box(2, c.accent);
-    s.fill.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    line.Child(s.fill);
-    s.tick = Box(1, c.fg);
-    s.tick.Width(2);
-    s.tick.Height(14);
-    s.tick.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    s.tick.IsHitTestVisible(false);
-    track.Children().Append(line);
-    track.Children().Append(s.tick);
-    sl.root.Children().Append(track);
-}
-
-// 이슬's slider: the name and the value in the quiet colour, then a groove kDewFat tall with
-// the accent filling it up to the value. The fill is never shorter than its round end, so
-// the glyph in it always lies on the accent.
-void DressDewSlider(Slider& sl, const wuxc::Grid& valueHost, const wuxc::Grid& track, PCWSTR glyph,
-                    const std::wstring& name, const wux::FrameworkElement& extra) {
-    auto& s = *sl.s;
-    const Palette& c = *s.c;
-    const DewInk& d = *c.dew;
-    s.track = kDewInner - 24;
-    s.cap = kDewFat;
-    auto top = Columns({-1, 0, 0}, 8);
-    top.Height(20);
-    sl.root.Spacing(2);  // with the name's line of 16 in that 20, 4 from the name to the groove
-    top.Children().Append(Text(name, 12, c.muted));
-    ValueField(s, valueHost, 12, c.muted, 400);
-    top.Children().Append(InColumn(valueHost, 1));
-    if (extra) top.Children().Append(InColumn(extra, 2));
-    sl.root.Children().Append(top);
-
-    track.Height(kDewFat);
-    track.Width(s.track);
-    track.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    track.Background(Brush(0));
-    auto well = Box(kDewFat / 2, d.well);
-    TopLine(well, d.wellTop);
-    s.fill = Box(kDewFat / 2, c.accent);
-    s.fill.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    s.fill.BorderThickness({0, 1, 0, 1});
-    s.fill.BorderBrush(Downward({{0, d.fillTop}, {1, d.fillBottom}}));
-    s.fill.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
-    s.mark = Glyph(glyph, 14, d.onAccent);
-    s.mark.Width(kDewFat);
-    s.mark.TextAlignment(wux::TextAlignment::Center);
-    s.mark.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    s.mark.IsHitTestVisible(false);
-    track.Children().Append(well);
-    track.Children().Append(s.fill);
-    track.Children().Append(s.mark);
-    sl.root.Children().Append(track);
-}
-
-// `sub`: the quieter contrast line under a monitor (20 high, 12 px, the value in fg). In 이슬
-// the monitor's own slider carries the sun and a `sub` one its own glyph.
-Slider MakeSlider(PCWSTR glyph, const std::wstring& name, int value, bool percent, bool sub,
-                  const wux::FrameworkElement& extra, std::function<void(int)> changed) {
-    const Palette& c = *g_c;
-    Slider sl;
-    sl.s = std::make_shared<Slider::State>();
-    auto s = sl.s;
-    s->percent = percent;
-    s->c = &c;
-    s->changed = std::move(changed);
-    sl.root = VStack(4);
-    wuxc::Grid valueHost, track;
-    if (c.dew) DressDewSlider(sl, valueHost, track, sub ? glyph : kGlyphSun, name, extra);
-    else DressSlider(sl, valueHost, track, glyph, name, sub, extra);
-    Slider::Show(*s, value);
-
-    auto setTo = [s](int v) {
-        v = std::clamp(v, 0, 100);
-        if (v == s->value) return;
-        Slider::Show(*s, v);
-        s->changed(v);
+    auto lined = [edge, s, line = look.line, focus = look.text](bool on) {
+        edge.BorderBrush(ui::Brush(s->typing ? focus : on ? line : 0));
     };
-    auto atX = [s, setTo](double x) { setTo(int(std::lround((x - s->cap / 2) / (s->track - s->cap) * 100))); };
-    Keep(track.PointerPressed(winrt::auto_revoke, [s, track, atX](auto&&, wux::Input::PointerRoutedEventArgs const& args) {
-        args.Handled(true);
-        s->dragging = track.CapturePointer(args.Pointer());
-        atX(args.GetCurrentPoint(track).Position().X);
-    }));
-    Keep(track.PointerMoved(winrt::auto_revoke, [s, track, atX](auto&&, wux::Input::PointerRoutedEventArgs const& args) {
-        if (s->dragging) atX(args.GetCurrentPoint(track).Position().X);
-    }));
-    Keep(track.PointerReleased(winrt::auto_revoke, [s, track](auto&&, wux::Input::PointerRoutedEventArgs const& args) {
-        s->dragging = false;
-        track.ReleasePointerCapture(args.Pointer());
-    }));
-    Keep(track.PointerCaptureLost(winrt::auto_revoke, [s](auto&&, auto&&) { s->dragging = false; }));
-    Keep(sl.root.PointerWheelChanged(winrt::auto_revoke, [s, setTo, root = sl.root](auto&&, wux::Input::PointerRoutedEventArgs const& args) {
-        args.Handled(true);
-        int notches = Notches(s->wheel, args.GetCurrentPoint(root).Properties().MouseWheelDelta());
-        if (notches && s->value >= 0) setTo(s->value + notches);
-    }));
-    // Pressing the value types one; Enter or leaving keeps it, Escape drops it.
-    auto endTyping = [s, setTo](bool keep) {
+    ui::OnHover(g_keep, host, [s, lined] { lined(s->value >= 0); }, [s, lined] { lined(s->typing); });
+    auto end = [s, lined](bool keep) {
         if (!s->typing) return;
         s->typing = false;
-        int v = TypedNumber(s->box, s->value);
+        std::wstring typed(s->box.Text());
+        wchar_t* rest = nullptr;
+        long v = wcstol(typed.c_str(), &rest, 10);
         s->box.Visibility(wux::Visibility::Collapsed);
-        s->text.Visibility(wux::Visibility::Visible);
-        if (keep) setTo(v);
+        s->edit.IsTabStop(true);
+        s->text.Opacity(1);
+        lined(false);
+        if (keep && rest != typed.c_str()) Slider::Turn(*s, int(std::clamp(v, 0L, 100L)));
     };
-    OnClick(valueHost, [s] {
+    ui::OnClick(g_keep, s->edit, [s, lined] {
         if (s->typing || s->value < 0) return;
         s->typing = true;
+        s->edit.IsTabStop(false);
         s->box.Text(std::to_wstring(s->value));
-        s->text.Visibility(wux::Visibility::Collapsed);
+        s->text.Opacity(0);
         s->box.Visibility(wux::Visibility::Visible);
+        lined(true);
         s->box.Focus(wux::FocusState::Programmatic);
         s->box.SelectAll();
     });
-    Keep(s->box.LostFocus(winrt::auto_revoke, [endTyping](auto&&, auto&&) { endTyping(true); }));
-    Keep(s->box.KeyDown(winrt::auto_revoke, [endTyping](auto&&, wux::Input::KeyRoutedEventArgs const& args) {
+    ui::Keep(g_keep, s->box.LostFocus(winrt::auto_revoke, [end](auto&&, auto&&) { end(true); }));
+    ui::Keep(g_keep, s->box.KeyDown(winrt::auto_revoke, [s, end](auto&&, wux::Input::KeyRoutedEventArgs const& args) {
         auto key = args.Key();
         if (key == winrt::Windows::System::VirtualKey::Enter || key == winrt::Windows::System::VirtualKey::Escape) {
             args.Handled(true);
-            endTyping(key == winrt::Windows::System::VirtualKey::Enter);
+            end(key == winrt::Windows::System::VirtualKey::Enter);
+            s->edit.Focus(wux::FocusState::Keyboard);
         }
     }));
-    return sl;
+    return host;
+}
+
+// The slider's line, `width` wide.
+wuxc::Slider LineOf(const Slider& slider,
+                    const bloom::Look& look,
+                    const bloom::Tones& tones,
+                    double width,
+                    const std::wstring& name) {
+    // through a weak one, as the line that calls it is the slider's own
+    std::weak_ptr<Slider::State> state = slider.s;
+    slider.s->line = ui::MakeLevelLine(g_keep, look, tones, width,
+                                       {.name = name,
+                                        .moved =
+                                            [state](int v) {
+                                                if (auto s = state.lock()) Slider::Turn(*s, v);
+                                            },
+                                        .settled = [] { RefreshMain(); }});
+    return slider.s->line.root;
+}
+
+// The wheel anywhere over `area` turns the slider by 1 a notch.
+void Wheel(const Slider& slider, const wuxc::Panel& area) {
+    area.Background(ui::Brush(0));
+    ui::Keep(g_keep, area.PointerWheelChanged(winrt::auto_revoke, [s = slider.s, area](auto&&, auto const& args) {
+        args.Handled(true);
+        int notches = Notches(s->wheel, args.GetCurrentPoint(area).Properties().MouseWheelDelta());
+        if (notches && s->value >= 0) Slider::Turn(*s, s->value + notches);
+    }));
 }
 
 // ============================================================================
 // Hotkeys and the one-flyout rule, on a message-only window of the taskbar thread
 // ============================================================================
 
-// Every Bloom add-on's flyout window carries this title; its class is the add-on's own.
-constexpr PCWSTR kFlyoutTitle = L"Bloom.Addon.Flyout";
+// This window is the add-on's part of ui::FlyoutRule (its title and message, with a class of its
+// own), and has a procedure of its own as the hotkeys come to it too.
 constexpr PCWSTR kFlyoutClass = L"Bloom.Addon.brightness.Flyout";
 constexpr int kKeyUp = 1, kKeyDown = 2;
 
 HWND g_flyoutWnd;  // taskbar thread
 bool g_keyBusy[2];  // registering failed: another program holds the combination
 int g_recording;    // 0, or kKeyUp / kKeyDown while that field waits for a combination
-
-UINT CloseFlyoutMsg() {
-    static UINT msg = RegisterWindowMessageW(L"Bloom.Addon.CloseFlyout");
-    return msg;
-}
 
 void ClosePanel();
 
@@ -2814,8 +1987,8 @@ void RegisterKeys() {
            g_prefs.down.vk, g_keyBusy[0], g_keyBusy[1]);
 }
 
-LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == CloseFlyoutMsg()) {
+LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) try {
+    if (msg == ui::FlyoutRule::CloseMessage()) {
         if (!g_unloading) ClosePanel();
         return 0;
     }
@@ -2825,6 +1998,9 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+} catch (...) {
+    Wh_Log(L"flyout message %u failed: %08X", msg, winrt::to_hresult());
+    return 0;
 }
 
 void CreateFlyoutWindow() {
@@ -2833,7 +2009,7 @@ void CreateFlyoutWindow() {
     wc.hInstance = ModuleInstance();
     wc.lpszClassName = kFlyoutClass;
     RegisterClassExW(&wc);
-    g_flyoutWnd = CreateWindowExW(0, kFlyoutClass, kFlyoutTitle, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+    g_flyoutWnd = CreateWindowExW(0, kFlyoutClass, ui::FlyoutRule::kTitle, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
                                   wc.hInstance, nullptr);
     if (!g_flyoutWnd) Wh_Log(L"flyout window not created: %u", GetLastError());
     RegisterKeys();
@@ -2847,12 +2023,6 @@ void DestroyFlyoutWindow() {
         g_flyoutWnd = nullptr;
     }
     UnregisterClassW(kFlyoutClass, ModuleInstance());
-}
-
-// Before this add-on's window opens, every other add-on's closes.
-void CloseOtherFlyouts() {
-    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, nullptr, kFlyoutTitle));)
-        if (w != g_flyoutWnd) PostMessageW(w, CloseFlyoutMsg(), 0, 0);
 }
 
 std::wstring KeyName(UINT vk) {
@@ -2975,13 +2145,13 @@ void FollowChange(const Mon& m) {
 
 // A read of the monitors arrived. Of those on their way back from a dim, one read at its value
 // is back; one read at another value after the last write to it is written again.
-void BackFromDim(uint64_t readAt) {
+void BackFromDim(uint64_t written) {
     g_backRead = false;
     if (g_dimmed || g_dimFrom.empty()) return;
     bool back = false;
     for (auto& m : g_mons) {
         auto it = g_dimFrom.find(m.id);
-        if (it == g_dimFrom.end() || !m.ok || m.changedAt > readAt) continue;
+        if (it == g_dimFrom.end() || !m.ok || m.valueWrite > written) continue;
         if (m.hw == ToHw(m, it->second)) {
             g_dimFrom.erase(it);
             back = true;
@@ -3070,32 +2240,40 @@ void DimAfterRead() {
 // The window: the monitors and the settings, as a flyout over the widget
 // ============================================================================
 
-enum class Page { kMain, kSettings, kConfirmOff };
+enum class Page { kMain, kMonitor, kSettings, kConfirmOff };
 
 struct PanelState {
     HWND taskbar = nullptr;
-    const Palette* c = &kDark;
+    bool dark = true;
+    double room = INFINITY;  // the tallest the window may be on its monitor
     wuxc::Flyout flyout{nullptr};
     wuxc::Border bubble{nullptr}, headHost{nullptr}, pageHost{nullptr};
     Page page = Page::kMain;
-    std::set<std::wstring> open;  // monitors whose contrast and power are shown
+    std::wstring moreId;  // the monitor whose contrast and power are shown
     std::map<std::wstring, Slider> sliders, contrasts;
     std::vector<std::wstring> listed;  // ids on the page, to tell when to rebuild it
+    bool stale = false;                // the page is to be built again once a drag on it is over
     std::wstring offId;                // the monitor the confirm page turns off; empty = every screen
     // Revoked before Hide: Closed comes after it, by when an unload may have freed the handler.
     wuxc::Primitives::FlyoutBase::Opened_revoker opened;
     wuxc::Primitives::FlyoutBase::Closing_revoker closing;
     wuxc::Primitives::FlyoutBase::Closed_revoker closed;
-    bloom::DewShade shade;  // 이슬's shadows, while the flyout is open
+    bloom::DewShade shade;  // the window's shadows, while the flyout is open
 };
 std::unique_ptr<PanelState> g_panel;
 
 void CALLBACK ShadeMoved(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG, DWORD, DWORD) {
     if (object == OBJID_WINDOW && g_panel && window == g_panel->shade.popup) g_panel->shade.Follow();
 }
+
 uint64_t g_panelClosedAt = 0;
 
 void ShowPage(Page page);
+
+const Mon* Find(const std::wstring& id) {
+    auto it = std::ranges::find_if(g_mons, [&](auto& m) { return m.id == id; });
+    return it == g_mons.end() ? nullptr : &*it;
+}
 
 // Turning screens off asks first; `id` names one monitor, empty means every screen.
 void ConfirmOff(const std::wstring& id) {
@@ -3120,207 +2298,341 @@ std::vector<std::wstring> ListedIds() {
     return ids;
 }
 
-wux::FrameworkElement BuildMonitorRow(const Mon& m) {
-    auto& p = *g_panel;
-    const Palette& c = *p.c;
-    std::wstring id = m.id;
-    auto row = VStack(0);
-    bool open = p.open.contains(id);
-    row.Padding(c.dew ? wux::Thickness{12, 4, 12, open ? 8.0 : 4.0} : wux::Thickness{12, 10, 12, 12});
-    wux::FrameworkElement chevron{nullptr};
-    if (!m.internal) {
-        auto more = MakeButton(Kind::kGhost, open ? kGlyphUp : kGlyphDown, L"", true,
-                               [id] {
-                                   if (!g_panel) return;
-                                   if (!g_panel->open.erase(id)) g_panel->open.insert(id);
-                                   ShowPage(Page::kMain);
-                               },
-                               c.dew ? 20 : 24);
-        if (!c.dew) more.root.Margin({0, 0, -4, 0});
-        if (open) more.root.Background(Brush(c.dew ? c.dew->wash : Ink(c, 8)));
-        SetTip(more.root, T(L"대비와 전원", L"Contrast & power"));
-        chevron = more.root;
-    }
-    auto slider = MakeSlider(m.internal ? kGlyphLaptop : kGlyphMonitor, m.name, m.value, true, false, chevron,
-                             [id](int v) { ChangeOne(id, v); });
-    row.Children().Append(slider.root);
-    p.sliders[id] = slider;
-    if (open) {
-        auto more = VStack(10);
-        more.Margin({0, c.dew ? 10.0 : 12.0, 0, 0});
-        if (m.contrastOk) {
-            auto contrast = MakeSlider(kGlyphContrast, T(L"대비", L"Contrast"), m.contrast, false, true, nullptr,
-                                       [id](int v) { ChangeContrast(id, v); });
-            more.Children().Append(contrast.root);
-            p.contrasts[id] = contrast;
+// ---- the main page ----------------------------------------------------------------------
+
+double InnerWidth(const bloom::Look& look) {
+    return ui::Inner(look, look.size.window);
+}
+
+// The hotkeys as words, a line for each that is set.
+std::wstring KeysTip() {
+    std::wstring tip;
+    for (auto [key, name] :
+         {std::pair{&g_prefs.up, T(L"밝게", L"Brighter")}, {&g_prefs.down, T(L"어둡게", L"Dimmer")}}) {
+        if (!key->vk) continue;
+        if (!tip.empty()) tip += L"\n";
+        tip += name;
+        PCWSTR between = L"  ";
+        for (auto& part : KeyParts(*key)) {
+            tip += between + part;
+            between = L"+";
         }
-        auto act = HStack(10);
-        auto off = MakeButton(Kind::kSolid, kGlyphPower, T(L"이 모니터 끄기", L"Turn off this monitor"), true,
-                              [id] { ConfirmOff(id); });
-        act.Children().Append(off.root);
-        act.Children().Append(Text(T(L"전원 버튼으로 다시 켭니다", L"Use the monitor's power button to turn it back on"), 12, c.faint));
-        more.Children().Append(act);
-        row.Children().Append(more);
     }
+    return tip;
+}
+
+// A level: its name, a key beside that where it has one, and its number, over its line.
+wuxc::StackPanel RowOf(const Slider& slider,
+                       const bloom::Look& look,
+                       const bloom::Tones& tones,
+                       const std::wstring& name,
+                       const wux::FrameworkElement& key,
+                       int value) {
+    constexpr double kGap = 8, kKeyGap = 2;
+    const double width = InnerWidth(look);
+    auto number = NumberOf(slider, look, tones, name);
+    auto title = ui::Text(name, look.type.row);
+    ui::SetTip(look, title, name);
+    auto lead = ui::Columns({-1, 0}, key ? kKeyGap : 0);
+    lead.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    lead.Children().Append(title);
+    if (key) lead.Children().Append(ui::InColumn(key, 1));
+    auto top = ui::Columns({-1, 0}, kGap);
+    top.MinHeight(look.size.iconButton);
+    top.Children().Append(lead);
+    top.Children().Append(ui::InColumn(number, 1));
+    // The slider already has a full pointer target above and below the track.
+    auto row = ui::VStack(0);
+    row.Children().Append(top);
+    row.Children().Append(LineOf(slider, look, tones, width, name));
+    Wheel(slider, row);
+    Slider::Show(*slider.s, value, false);
     return row;
 }
 
-std::wstring IdleFoot() {
-    return g_prefs.idleOn ? Format(T(L"%d분 뒤 %d %%", L"%d %% after %d min"), g_korean ? g_prefs.idleMinutes : g_prefs.idleLevel,
-                                   g_korean ? g_prefs.idleLevel : g_prefs.idleMinutes)
-                          : std::wstring(T(L"유휴 시 어둡게 꺼짐", L"Idle dimming off"));
+// The way to what a monitor has besides its brightness.
+wux::FrameworkElement MoreKey(const Mon& m, const bloom::Look& look, const bloom::Tones& tones) {
+    return ui::IconButton(g_keep, look, tones, kGlyphMore, T(L"대비와 전원", L"Contrast & power"),
+                          [id = m.id] {
+                              if (!g_panel) return;
+                              g_panel->moreId = id;
+                              ShowPage(Page::kMonitor);
+                          })
+        .root;
 }
 
-wux::UIElement BuildMain() {
+// The monitors, one under another. A built-in panel has nothing besides its brightness.
+wuxc::StackPanel LevelsOf(const std::vector<const Mon*>& shown, const bloom::Look& look, const bloom::Tones& tones) {
+    auto rows = ui::VStack(look.size.apart);
+    for (auto* m : shown) {
+        Slider slider;
+        slider.s->changed = [id = m->id](int v) { ChangeOne(id, v); };
+        rows.Children().Append(
+            RowOf(slider, look, tones, m->name, m->internal ? nullptr : MoreKey(*m, look, tones), m->value));
+        if (auto keys = KeysTip(); !keys.empty()) ui::SetTip(look, slider.s->number, keys);
+        g_panel->sliders[m->id] = slider;
+    }
+    return rows;
+}
+
+// The page of one monitor: its brightness, its contrast if that can be set, and its power.
+wuxc::StackPanel BuildMonitor(const bloom::Look& look, const bloom::Tones& tones) {
     auto& p = *g_panel;
-    const Palette& c = *p.c;
-    auto page = VStack(0);
     p.sliders.clear();
     p.contrasts.clear();
     p.listed = ListedIds();
+    const Mon& m = *Find(p.moreId);
+    auto levels = ui::VStack(look.size.apart);
+    Slider brightness;
+    brightness.s->changed = [id = m.id](int v) { ChangeOne(id, v); };
+    levels.Children().Append(RowOf(brightness, look, tones, T(L"밝기", L"Brightness"), nullptr, m.value));
+    p.sliders[m.id] = brightness;
+    if (m.contrastOk) {
+        Slider contrast;
+        contrast.s->changed = [id = m.id](int v) { ChangeContrast(id, v); };
+        levels.Children().Append(RowOf(contrast, look, tones, T(L"대비", L"Contrast"), nullptr, m.contrast));
+        p.contrasts[m.id] = contrast;
+    }
+    auto off = ui::MakeButton(g_keep, look, tones, ui::Kind::kPlain, L"", T(L"끄기", L"Turn off"),
+                              [id = m.id] { ConfirmOff(id); });
+    auto power = ui::OptionRow(look, nullptr, T(L"이 모니터 끄기", L"Turn off this monitor"),
+                               T(L"전원 버튼으로 다시 켭니다", L"Use the monitor's power button to turn it back on"),
+                               {off.root});
+    return ui::Groups(look, {{.content = levels}, {.content = ui::Rows(look, {power}), .rows = true}});
+}
 
-    std::vector<wux::FrameworkElement> rows;
-    std::vector<std::wstring> off;
-    for (auto& m : g_mons) {
-        if (!m.ok) off.push_back(m.name);
-        else if (Shown(m)) rows.push_back(BuildMonitorRow(m));
-    }
-    if (rows.empty()) {
-        auto empty = OptionRow(Glyph(kGlyphMonitor, 14, c.muted), L"",
-                               !g_scanned ? T(L"모니터를 찾는 중…", L"Searching for monitors…")
-                               : off.empty() ? T(L"보이게 둔 모니터가 없습니다. 설정에서 고릅니다.",
-                                                 L"No monitors are set to visible. Choose monitors in Settings.")
-                                             : T(L"밝기를 바꿀 수 있는 모니터가 없습니다.",
-                                                 L"No monitors with adjustable brightness found."),
-                               {});
-        rows.push_back(empty);
-    }
-    // 이슬: one module right under the head, the monitors 10 apart in it with no line between
-    // and 12 from its edge to the first name and from the last groove.
-    auto list = PanelOf(rows, !c.dew);
-    if (c.dew) list.Padding({0, 6, 0, 8});
-    else list.Margin({0, 8, 0, 0});
-    page.Children().Append(list);
+// In the monitors' place while there are none to show.
+wux::FrameworkElement NoMonitors(const bloom::Look& look, bool silent) {
+    auto stack = ui::VStack(12);
+    stack.Padding({0, 16, 0, 16});
+    stack.Children().Append(ui::Glyph(kGlyphMonitor, 28, look.faint));
+    auto words = ui::Wrapped(
+        !g_scanned ? T(L"모니터를 찾는 중…", L"Searching for monitors…")
+        : silent   ? T(L"밝기를 바꿀 수 있는 모니터가 없습니다.", L"No monitors with adjustable brightness found.")
+                   : T(L"보이게 둔 모니터가 없습니다. 설정에서 고릅니다.",
+                       L"No monitors are set to visible. Choose monitors in Settings."),
+        look.type.row.size, look.dim);
+    words.TextAlignment(wux::TextAlignment::Center);
+    words.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    stack.Children().Append(words);
+    return stack;
+}
 
-    // Monitors that do not answer: say why, with a way to look again.
-    if (!off.empty()) {
-        std::wstring names;
-        for (auto& n : off) names += (names.empty() ? L"" : L", ") + n;
-        auto notice = Box(c.dew ? kDewModule : 12, c.dew ? c.dew->mod : Ink(c, 5));
-        notice.Margin({0, c.dew ? kDewGap : 8, 0, 0});
-        notice.Padding({12, 10, 10, 10});
-        auto line = Columns({0, -1, 0}, 10);
-        line.Children().Append(Glyph(kGlyphMonitor, 14, c.muted));
-        line.Children().Append(InColumn(
-            Wrapped(g_korean ? Format(L"%s%s DDC/CI가 꺼져 있어 밝기를 바꿀 수 없습니다. 모니터 메뉴에서 켜십시오.",
-                                      names.c_str(), Topic(names))
-                             : Format(L"%s: DDC/CI is off, so its brightness cannot be set. Turn it on in the "
-                                      L"monitor's menu.",
-                                      names.c_str()),
-                    12, c.muted),
-            1));
-        auto again = MakeButton(Kind::kSolid, nullptr, T(L"다시 찾기", L"Rescan"), true, [] { RequestScan(); });
-        again.root.VerticalAlignment(wux::VerticalAlignment::Center);
-        line.Children().Append(InColumn(again.root, 2));
-        notice.Child(line);
-        if (c.dew) TopLine(notice, c.dew->lit);
-        page.Children().Append(notice);
-    }
+// Monitors that do not answer: why, and a way to look again.
+wux::FrameworkElement Notice(const bloom::Look& look,
+                             const bloom::Tones& tones,
+                             const std::vector<std::wstring>& silent) {
+    std::wstring names;
+    for (auto& n : silent) names += (names.empty() ? L"" : L", ") + n;
+    auto stack = ui::VStack(12);
+    stack.Children().Append(ui::Wrapped(
+        g_korean ? Format(L"%s%s DDC/CI가 꺼져 있어 밝기를 바꿀 수 없습니다. 모니터 메뉴에서 켜십시오.", names.c_str(),
+                          Topic(names))
+                 : Format(L"%s: DDC/CI is off, so its brightness cannot be set. Turn it on in the monitor's menu.",
+                          names.c_str()),
+        look.type.note.size, look.dim));
+    stack.Children().Append(ui::MakeButton(g_keep, look, tones, ui::Kind::kPlain, L"", T(L"다시 찾기", L"Rescan"), [] {
+                                RequestScan();
+                            }).root);
+    return stack;
+}
 
-    wuxc::Border foot;
-    if (c.dew) {
-        // On the glass under the module, with no line: its words under the module's.
-        foot.Padding({12, 8, 8, 6});
-    } else {
-        foot.BorderThickness({0, 1, 0, 0});
-        foot.BorderBrush(Brush(Ink(c, 8)));
-        foot.Padding({4, 8, 4, 0});
-        foot.Margin({0, 8, 0, 0});
-    }
-    auto footRow = Columns({0, -1, 0}, 8);
-    footRow.Children().Append(Glyph(kGlyphIdle, 12, c.faint));
-    footRow.Children().Append(InColumn(Text(IdleFoot(), 12, c.faint), 1));
-    auto keys = HStack(4);
-    auto& up = g_prefs.up;
-    auto& down = g_prefs.down;
+wuxc::Border KeyCap(const bloom::Look& look, const std::wstring& label) {
+    auto cap = ui::Box(look.corner.key, look.cap);
+    cap.Height(20);
+    cap.MinWidth(22);
+    cap.Padding({6, 0, 6, 0});
+    auto words = ui::Text(label, 11.5, look.dim);
+    words.TextTrimming(wux::TextTrimming::None);
+    words.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    cap.Child(words);
+    return cap;
+}
+
+// A line at the foot of the page: an icon, words, and what stands at the right.
+wuxc::Grid FootRow(const bloom::Look& look, PCWSTR glyph, PCWSTR name, const wux::FrameworkElement& right) {
+    return ui::OptionRow(look, ui::Glyph(glyph, look.size.icon, look.dim), name, L"", {right});
+}
+
+wuxc::StackPanel KeyCaps(const bloom::Look& look, const std::vector<std::wstring>& parts) {
+    auto caps = ui::HStack(4);
+    for (auto& part : parts) caps.Children().Append(KeyCap(look, part));
+    return caps;
+}
+
+// The hotkeys: in one row while both have the same keys to hold and that fits, else in two.
+std::vector<wuxc::Grid> KeyRows(const bloom::Look& look, double width) {
+    // The icon and the name before the caps, in English too.
+    const double name = look.size.icon + 2 * look.size.iconGap + 5.2 * look.type.row.size;
+    auto &up = g_prefs.up, &down = g_prefs.down;
+    std::vector<wuxc::Grid> rows;
     if (up.vk && down.vk && up.mods == down.mods) {
         auto parts = KeyParts(up);
         parts.push_back(KeyName(down.vk));
-        for (auto& k : parts) keys.Children().Append(KeyCap(k));
-    } else {
-        for (auto* k : {&up, &down})
-            if (k->vk)
-                for (auto& part : KeyParts(*k)) keys.Children().Append(KeyCap(part));
+        auto caps = KeyCaps(look, parts);
+        caps.Measure({INFINITY, INFINITY});
+        if (caps.DesiredSize().Width <= width - name) {
+            rows.push_back(FootRow(look, kGlyphKeys, T(L"단축키", L"Shortcuts"), caps));
+            return rows;
+        }
     }
-    footRow.Children().Append(InColumn(keys, 2));
-    foot.Child(footRow);
-    page.Children().Append(foot);
-    return page;
+    for (auto [key, name] : {std::pair{&up, T(L"밝게", L"Brighter")}, {&down, T(L"어둡게", L"Dimmer")}})
+        if (key->vk) rows.push_back(FootRow(look, kGlyphKeys, name, KeyCaps(look, KeyParts(*key))));
+    return rows;
 }
 
-// New numbers into the open main page; a changed list rebuilds it.
-void RefreshMain() {
-    if (!g_panel || g_panel->page != Page::kMain) return;
+// "5분 뒤 20 %"
+std::wstring IdleWords() {
+    return Format(T(L"%d분 뒤 %d %%", L"%d %% after %d min"), g_korean ? g_prefs.idleMinutes : g_prefs.idleLevel,
+                  g_korean ? g_prefs.idleLevel : g_prefs.idleMinutes);
+}
+
+PCWSTR IdleName() {
+    return T(L"유휴 시 어둡게", L"Dim when idle");
+}
+
+// Under the monitors: the hotkeys, and how the idle dimming is set while it is on. Null when neither is.
+wux::FrameworkElement FootOf(const bloom::Look& look, double width) {
+    auto rows = KeyRows(look, width);
+    if (g_prefs.idleOn) {
+        auto idle = FootRow(look, kGlyphIdle, IdleName(), ui::Text(IdleWords(), look.type.aside));
+        idle.Background(ui::Brush(0));  // so the tooltip shows anywhere on the row
+        ui::SetTip(look, idle, IdleName());
+        rows.push_back(idle);
+    }
+    if (rows.empty()) return nullptr;
+    return ui::Rows(look, {rows.begin(), rows.end()});
+}
+
+wuxc::StackPanel BuildMain(const bloom::Look& look, const bloom::Tones& tones) {
     auto& p = *g_panel;
-    if (p.listed != ListedIds()) {
-        ShowPage(Page::kMain);
-        return;
-    }
+    p.sliders.clear();
+    p.contrasts.clear();
+    p.listed = ListedIds();
+    std::vector<const Mon*> shown;
+    std::vector<std::wstring> silent;
     for (auto& m : g_mons) {
-        if (auto it = p.sliders.find(m.id); it != p.sliders.end()) it->second.Set(m.value);
-        if (auto it = p.contrasts.find(m.id); it != p.contrasts.end()) it->second.Set(m.contrast);
+        if (!m.ok)
+            silent.push_back(m.name);
+        else if (Shown(m))
+            shown.push_back(&m);
+    }
+    std::vector<ui::Group> groups;
+    if (shown.empty()) groups.push_back({.content = NoMonitors(look, !silent.empty())});
+    if (!shown.empty()) groups.push_back({.content = LevelsOf(shown, look, tones)});
+    if (!silent.empty()) groups.push_back({.content = Notice(look, tones, silent)});
+    if (auto foot = FootOf(look, InnerWidth(look))) groups.push_back({.content = foot, .rows = true});
+    return ui::Groups(look, groups);
+}
+
+// Whether the page shows levels.
+bool OnLevels() {
+    return g_panel && (g_panel->page == Page::kMain || g_panel->page == Page::kMonitor);
+}
+
+// Whether the pointer holds a level of a monitor that is still there to show.
+bool Dragging() {
+    if (!OnLevels()) return false;
+    auto held = [](const std::map<std::wstring, Slider>& sliders, const Mon& m) {
+        auto it = sliders.find(m.id);
+        return it != sliders.end() && it->second.Held();
+    };
+    return std::ranges::any_of(g_mons, [&](auto& m) {
+        return Shown(m) && (held(g_panel->sliders, m) || (m.contrastOk && held(g_panel->contrasts, m)));
+    });
+}
+
+// Builds the open page again, as something it was built from has changed. That would take a level
+// being dragged from the pointer that holds it, so until that lets go the page stays, and this is
+// false.
+bool RebuildPage() {
+    if (!g_panel) return false;
+    if (Dragging()) {
+        g_panel->stale = true;
+        return false;
+    }
+    ShowPage(g_panel->page);
+    return true;
+}
+
+// New numbers into the open page; a changed list rebuilds it. `glide`: the lines go to them, as they come from
+// elsewhere; not while the pointer holds one that others go along with.
+void RefreshMain(bool glide) {
+    if (!OnLevels()) return;
+    auto& p = *g_panel;
+    if ((p.stale || p.listed != ListedIds()) && RebuildPage()) return;
+    glide = glide && !Dragging();
+    for (auto& m : g_mons) {
+        if (auto it = p.sliders.find(m.id); it != p.sliders.end()) it->second.Set(m.value, glide);
+        if (auto it = p.contrasts.find(m.id); it != p.contrasts.end()) it->second.Set(m.contrast, glide);
     }
 }
 
-// ---- settings page --------------------------------------------------------------------
+// ---- the settings page ------------------------------------------------------------------
 
 // A hotkey field: its key caps; pressed, it waits for the next combination.
-wuxc::UserControl HotKeyField(int which) {
-    const Palette& c = *g_c;
+wuxc::UserControl HotKeyField(const bloom::Look& look, int which) {
+    const double kHeight = look.size.button;
     HotKey key = which == kKeyUp ? g_prefs.up : g_prefs.down;
     bool recording = g_recording == which;
     wuxc::UserControl field;
+    double corner = bloom::Corner(look, float(kHeight));
     field.IsTabStop(true);
-    field.UseSystemFocusVisuals(false);
-    auto box = Box(Corner(c, 8, 28), c.dew ? c.dew->field : Ink(c, 8));
-    box.Height(28);
-    box.Padding({recording ? 8.0 : 6.0, 0, recording ? 10.0 : 6.0, 0});
-    box.BorderThickness({1, 1, 1, 1});
-    box.BorderBrush(Brush(recording ? Ink(c, 25) : 0));
-    auto row = HStack(4);
+    ui::FocusRing(field, look, corner);
+    wux::Automation::AutomationProperties::SetName(field,
+                                                   which == kKeyUp ? T(L"밝게", L"Brighter") : T(L"어둡게", L"Dimmer"));
+    auto box = ui::MakePlate(look.field, corner, -36, kHeight).root;
+    uint32_t line = bloom::Faded(look.text, 0.25);
+    wuxc::Border edge;
+    edge.CornerRadius(ui::Round(corner));
+    edge.BorderThickness({1, 1, 1, 1});
+    edge.BorderBrush(ui::Brush(recording ? look.text : 0));
+    edge.IsHitTestVisible(false);
+    box.Children().Append(edge);
+    auto row = ui::HStack(4);
     row.VerticalAlignment(wux::VerticalAlignment::Center);
+    bool words = recording || !key.vk;
+    row.Margin({words ? 12.0 : 5.0, 0, words ? 12.0 : 5.0, 0});
     if (recording) {
-        auto caret = Box(0, c.accent);
-        caret.Width(1.5);
-        caret.Height(14);
-        row.Children().Append(caret);
-        row.Children().Append(Text(T(L"키를 누르십시오", L"Press keys"), 12, c.faint));
+        row.Children().Append(ui::Text(T(L"키를 누르십시오", L"Press keys"), look.type.key));
     } else if (key.vk) {
-        for (auto& part : KeyParts(key)) row.Children().Append(KeyCap(part));
+        for (auto& part : KeyParts(key)) row.Children().Append(KeyCap(look, part));
     } else {
-        row.Children().Append(Text(T(L"없음", L"None"), 12, c.faint));
+        row.Children().Append(ui::Text(T(L"없음", L"None"), look.type.note));
     }
-    box.Child(row);
+    box.Children().Append(row);
     field.Content(box);
     if (!recording)
-        OnHover(
-            box, [box, cp = &c] { box.BorderBrush(Brush(Ink(*cp, 25))); }, [box] { box.BorderBrush(Brush(0)); });
-    OnClick(box, [which] {
+        ui::OnHover(
+            g_keep, box, [edge, line] { edge.BorderBrush(ui::Brush(line)); },
+            [edge] { edge.BorderBrush(ui::Brush(0)); });
+    auto press = [which] {
+        if (!g_panel) return;  // posted by a key, and the window went first: nothing would end the recording
         g_recording = g_recording == which ? 0 : which;
         RegisterKeys();
         ShowPage(Page::kSettings);
-    });
+    };
+    ui::OnClick(g_keep, box, press);
+    if (!recording)
+        ui::Keep(g_keep, field.KeyDown(winrt::auto_revoke, [press](auto&&, wux::Input::KeyRoutedEventArgs const& args) {
+            using winrt::Windows::System::VirtualKey;
+            if (args.Key() != VirtualKey::Enter && args.Key() != VirtualKey::Space) return;
+            args.Handled(true);
+            g_thread.Post(press);  // once the key is through, or it would be the first one the field takes
+        }));
     if (recording) {
-        Keep(field.Loaded(winrt::auto_revoke, [field](auto&&, auto&&) { field.Focus(wux::FocusState::Programmatic); }));
-        Keep(field.LostFocus(winrt::auto_revoke, [](auto&&, auto&&) {
+        ui::Keep(g_keep, field.Loaded(winrt::auto_revoke,
+                                      [field](auto&&, auto&&) { field.Focus(wux::FocusState::Programmatic); }));
+        ui::Keep(g_keep, field.LostFocus(winrt::auto_revoke, [](auto&&, auto&&) {
             if (!g_recording) return;
             g_recording = 0;
             RegisterKeys();
-            Post([] {
+            g_thread.Post([] {
                 if (g_panel && g_panel->page == Page::kSettings) ShowPage(Page::kSettings);
             });
         }));
-        Keep(field.PreviewKeyDown(winrt::auto_revoke, [which](auto&&, wux::Input::KeyRoutedEventArgs const& args) {
+        ui::Keep(g_keep, field.PreviewKeyDown(winrt::auto_revoke, [which](auto&&,
+                                                                          wux::Input::KeyRoutedEventArgs const& args) {
             args.Handled(true);
             UINT vk = UINT(args.Key());
             if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN ||
@@ -3347,21 +2659,12 @@ wuxc::UserControl HotKeyField(int which) {
             }
             g_recording = 0;
             RegisterKeys();
-            Post([] {
+            g_thread.Post([] {
                 if (g_panel && g_panel->page == Page::kSettings) ShowPage(Page::kSettings);
             });
         }));
     }
     return field;
-}
-
-wux::UIElement Scrolled(const wux::UIElement& content, double maxHeight) {
-    wuxc::ScrollViewer scroll;
-    scroll.MaxHeight(maxHeight);
-    scroll.HorizontalScrollBarVisibility(wuxc::ScrollBarVisibility::Disabled);
-    scroll.VerticalScrollBarVisibility(wuxc::ScrollBarVisibility::Auto);
-    scroll.Content(content);
-    return scroll;
 }
 
 void PrefsChanged() {
@@ -3370,279 +2673,242 @@ void PrefsChanged() {
     PaintWidgets(true);
 }
 
-wux::UIElement BuildSettings() {
-    auto& p = *g_panel;
-    const Palette& c = *p.c;
-    auto page = VStack(0);
+wuxc::StackPanel BuildSettings(const bloom::Look& look, const bloom::Tones& tones) {
+    std::vector<ui::Group> groups;
+    auto section = [&](PCWSTR title, const std::vector<wux::FrameworkElement>& rows) {
+        groups.push_back({.content = ui::Rows(look, rows), .title = title, .rows = true});
+    };
+    auto row = [&](PCWSTR title, PCWSTR sub, const std::vector<wux::FrameworkElement>& right) {
+        return ui::OptionRow(look, nullptr, title, sub, right);
+    };
+    auto field = [&](const std::wstring& name, int value, int lo, int hi, PCWSTR unit, std::function<void(int)> changed,
+                     double width = 0) {
+        auto control = ui::MakeNumberField(
+            g_keep, look, tones,
+            {.value = value, .lo = lo, .hi = hi, .unit = unit, .width = width, .changed = std::move(changed)});
+        wux::Automation::AutomationProperties::SetName(control.box, name);
+        return control.root;
+    };
 
-    page.Children().Append(SectionHead(T(L"작업표시줄", L"Taskbar")));
-    auto number = MakeSegment({T(L"첫 모니터", L"First monitor"), T(L"평균", L"Average")}, g_prefs.pillNumber, [](int i) {
-        g_prefs.pillNumber = i;
-        PrefsChanged();
-    });
-    auto wheel = NumberBox(g_prefs.wheelStep, 1, 25, L"%", [](int v) {
+    auto number =
+        ui::MakeSegment(g_keep, look, {T(L"첫 모니터", L"First monitor"), T(L"평균", L"Average")}, g_prefs.pillNumber,
+                        [](int i) {
+                            g_prefs.pillNumber = i;
+                            PrefsChanged();
+                        },
+                        {.pad = 12});
+    PCWSTR wheelStep = T(L"휠 한 칸", L"Wheel step");
+    auto wheel = field(wheelStep, g_prefs.wheelStep, 1, 25, L"%", [](int v) {
         g_prefs.wheelStep = v;
         SavePrefs();
     });
-    page.Children().Append(PanelOf({OptionRow(nullptr, T(L"알약 숫자", L"Pill number"), L"", {number.root}),
-                                     OptionRow(nullptr, T(L"휠 한 칸", L"Wheel step"), L"", {wheel})}));
+    section(T(L"작업표시줄", L"Taskbar"),
+            {row(T(L"알약 숫자", L"Pill number"), L"", {number.root}), row(wheelStep, L"", {wheel})});
 
     if (!g_mons.empty()) {
-        page.Children().Append(SectionHead(T(L"범위 맞추기", L"Brightness range")));
         std::vector<wux::FrameworkElement> rows;
         for (auto& m : g_mons) {
             std::wstring id = m.id;
             MonPref mp = PrefOf(id);
-            auto range = HStack(4);
-            range.VerticalAlignment(wux::VerticalAlignment::Center);
-            range.Children().Append(NumberBox(mp.lo, 0, 99, L"", [id](int v) {
-                auto& e = EditPref(id);
-                e.lo = v;
-                e.hi = std::max(e.hi, v + 1);
-                PrefsChanged();
-            }, 46));
-            range.Children().Append(Text(L"–", 12, c.faint));
-            range.Children().Append(NumberBox(mp.hi, 1, 100, L"", [id](int v) {
-                auto& e = EditPref(id);
-                e.hi = v;
-                e.lo = std::min(e.lo, v - 1);
-                PrefsChanged();
-            }, 46));
-            auto eye = MakeButton(Kind::kGhost, mp.hidden ? kGlyphHide : kGlyphView, L"", true, [id] {
-                auto& e = EditPref(id);
-                e.hidden = !e.hidden;
-                PrefsChanged();
-                ShowPage(Page::kSettings);
-            });
-            SetTip(eye.root, mp.hidden ? T(L"창에 보이기", L"Show in window") : T(L"창에서 숨기기", L"Hide from window"));
-            auto lead = Glyph(m.internal ? kGlyphLaptop : kGlyphMonitor, 14, c.muted);
-            auto row = OptionRow(lead, m.name, m.ok ? L"" : T(L"DDC/CI 꺼짐", L"DDC/CI off"), {range, eye.root});
-            if (mp.hidden) row.Opacity(0.6);
-            rows.push_back(row);
+            constexpr double kField = 46;
+            auto range = ui::HStack(4);
+            range.Children().Append(field(
+                m.name + L" 0%", mp.lo, 0, 99, L"",
+                [id](int v) {
+                    auto& e = EditPref(id);
+                    e.lo = v;
+                    e.hi = std::max(e.hi, v + 1);
+                    PrefsChanged();
+                },
+                kField));
+            range.Children().Append(ui::Text(L"–", 12, look.faint));
+            range.Children().Append(field(
+                m.name + L" 100%", mp.hi, 1, 100, L"",
+                [id](int v) {
+                    auto& e = EditPref(id);
+                    e.hi = v;
+                    e.lo = std::min(e.lo, v - 1);
+                    PrefsChanged();
+                },
+                kField));
+            auto eye = ui::IconButton(
+                g_keep, look, tones, mp.hidden ? kGlyphHide : kGlyphView,
+                mp.hidden ? T(L"창에 보이기", L"Show in window") : T(L"창에서 숨기기", L"Hide from window"), [id] {
+                    auto& e = EditPref(id);
+                    e.hidden = !e.hidden;
+                    PrefsChanged();
+                    ShowPage(Page::kSettings);
+                });
+            eye.root.Margin({-4, 0, -ui::PastIcon(look), 0});
+            auto lead = ui::Glyph(m.internal ? kGlyphLaptop : kGlyphMonitor, look.size.icon, look.dim);
+            auto line =
+                ui::OptionRow(look, lead, m.name, m.ok ? L"" : T(L"DDC/CI 꺼짐", L"DDC/CI off"), {range, eye.root});
+            ui::SetTip(look, line, m.name);  // a long one is cut
+            if (mp.hidden) line.Opacity(0.6);
+            rows.push_back(line);
         }
-        page.Children().Append(PanelOf(rows));
+        section(T(L"범위 맞추기", L"Brightness range"), rows);
     }
 
-    page.Children().Append(SectionHead(T(L"단축키", L"Shortcuts")));
     auto keyRow = [&](int which, PCWSTR title) {
         bool busy = g_keyBusy[which - 1];
-        return OptionRow(nullptr, title, busy ? T(L"다른 프로그램이 사용 중", L"Used by another app") : L"",
-                         {HotKeyField(which)});
+        return row(title, busy ? T(L"다른 프로그램이 사용 중", L"Used by another app") : L"",
+                   {HotKeyField(look, which)});
     };
-    auto step = NumberBox(g_prefs.keyStep, 1, 50, L"%", [](int v) {
+    PCWSTR keyStep = T(L"한 번에", L"Step size");
+    auto step = field(keyStep, g_prefs.keyStep, 1, 50, L"%", [](int v) {
         g_prefs.keyStep = v;
         SavePrefs();
     });
-    page.Children().Append(PanelOf({keyRow(kKeyUp, T(L"밝게", L"Brighter")), keyRow(kKeyDown, T(L"어둡게", L"Dimmer")),
-                                     OptionRow(nullptr, T(L"한 번에", L"Step size"), L"", {step})}));
+    section(T(L"단축키", L"Shortcuts"), {keyRow(kKeyUp, T(L"밝게", L"Brighter")),
+                                         keyRow(kKeyDown, T(L"어둡게", L"Dimmer")), row(keyStep, L"", {step})});
 
-    page.Children().Append(SectionHead(T(L"유휴 시 어둡게", L"Dim when idle")));
-    auto idleSwitch = MakeSwitch(g_prefs.idleOn, [](bool on) {
-        g_prefs.idleOn = on;
-        SavePrefs();
-        SetIdleInterval();
-    });
-    auto minutes = NumberBox(g_prefs.idleMinutes, 1, 120, T(L"분", L"min"), [](int v) {
+    auto idle = ui::Switch(
+        g_keep, look, tones, g_prefs.idleOn,
+        [](bool on) {
+            g_prefs.idleOn = on;
+            SavePrefs();
+            SetIdleInterval();
+        },
+        IdleName());
+    PCWSTR waitTime = T(L"기다리는 시간", L"Wait time"), dimTo = T(L"어둡게 할 밝기", L"Dimmed brightness");
+    auto minutes = field(waitTime, g_prefs.idleMinutes, 1, 120, T(L"분", L"min"), [](int v) {
         g_prefs.idleMinutes = v;
         SavePrefs();
     });
-    auto level = NumberBox(g_prefs.idleLevel, 0, 100, L"%", [](int v) {
+    auto level = field(dimTo, g_prefs.idleLevel, 0, 100, L"%", [](int v) {
         g_prefs.idleLevel = v;
         SavePrefs();
     });
-    page.Children().Append(PanelOf({
-        OptionRow(nullptr, T(L"쓰기", L"Enable"), T(L"입력이 오면 원래 밝기로 돌아갑니다", L"Restores original brightness on input"),
-                  {idleSwitch}),
-        OptionRow(nullptr, T(L"기다리는 시간", L"Wait time"), L"", {minutes}),
-        OptionRow(nullptr, T(L"어둡게 할 밝기", L"Dimmed brightness"), L"", {level}),
-        OptionRow(nullptr, L"",
-                  T(L"동영상처럼 화면을 켜 두는 프로그램이 있으면 어둡게 하지 않습니다.",
-                    L"Does not dim while an app like a video player is keeping the screen awake."),
-                  {}),
-    }));
-    return Scrolled(page, 520);
+    section(IdleName(),
+            {row(T(L"쓰기", L"Enable"),
+                 T(L"입력이 오면 원래 밝기로 돌아갑니다", L"Restores original brightness on input"), {idle}),
+             row(waitTime, L"", {minutes}), row(dimTo, L"", {level}),
+             row(L"",
+                 T(L"동영상처럼 화면을 켜 두는 프로그램이 있으면 어둡게 하지 않습니다.",
+                   L"Does not dim while an app like a video player is keeping the screen awake."),
+                 {})});
+    return ui::Groups(look, groups);
 }
 
-// ---- the frame ---------------------------------------------------------------------
+// ---- before a screen goes dark ----------------------------------------------------------
 
-// The top line (32): the title and three icon buttons, or a way back and the page's name.
-// 이슬: 40, the title over the modules' words and the buttons 6 in from the glass's edge.
-wux::UIElement BuildHead(Page page) {
-    const Palette& c = *g_panel->c;
-    if (page == Page::kMain) {
-        auto row = Columns({-1, 0, 0, 0}, 4);
-        row.Height(c.dew ? 40 : 32);
-        if (c.dew) row.Padding({0, 0, 6, 0});
-        auto title = Text(T(L"밝기", L"Brightness"), 13, c.fg, 600);
-        title.Margin({c.dew ? 12.0 : 6.0, 0, 0, 0});
-        row.Children().Append(title);
-        auto link = MakeIconToggle(kGlyphLink, g_prefs.link, T(L"모두 함께", L"Link all"), [](bool on) {
-            g_prefs.link = on;
-            SavePrefs();
-        });
-        row.Children().Append(InColumn(link, 1));
-        auto screenOff = MakeButton(Kind::kGhost, kGlyphPower, L"", false, [] { ConfirmOff(L""); });
-        SetTip(screenOff.root, T(L"화면 끄기", L"Turn Off Display"));
-        row.Children().Append(InColumn(screenOff.root, 2));
-        auto gear = MakeButton(Kind::kGhost, kGlyphSettings, L"", false, [] { ShowPage(Page::kSettings); });
-        SetTip(gear.root, T(L"설정", L"Settings"));
-        row.Children().Append(InColumn(gear.root, 3));
-        for (uint32_t i = 1; i < row.Children().Size(); i++)
-            row.Children().GetAt(i).as<wux::FrameworkElement>().VerticalAlignment(wux::VerticalAlignment::Center);
-        return row;
+// Back from a page to the one that led there.
+void LeavePage() {
+    if (!g_panel) return;
+    if (g_recording) {
+        g_recording = 0;
+        RegisterKeys();
     }
-    auto row = Columns({0, -1}, 4);
-    row.Height(c.dew ? 40 : 32);
-    if (c.dew) row.Padding({6, 0, 0, 0});
-    auto back = MakeButton(Kind::kGhost, kGlyphBack, L"", false, [] {
-        if (g_recording) {
-            g_recording = 0;
-            RegisterKeys();
-        }
-        ShowPage(Page::kMain);
-    });
-    back.root.VerticalAlignment(wux::VerticalAlignment::Center);
-    row.Children().Append(back.root);
-    row.Children().Append(InColumn(Text(page == Page::kSettings ? T(L"밝기 설정", L"Brightness Settings")
-                                                                : g_panel->offId.empty() ? T(L"화면 끄기", L"Turn Off Display")
-                                                                 : T(L"이 모니터 끄기", L"Turn off this monitor"),
-                                        13, c.fg, 600),
-                                   1));
-    return row;
+    ShowPage(g_panel->page == Page::kConfirmOff && !g_panel->offId.empty() ? Page::kMonitor : Page::kMain);
 }
 
 // Screens go dark at once, so both power buttons ask first.
-wux::UIElement BuildConfirmOff() {
-    const Palette& c = *g_panel->c;
+wuxc::StackPanel BuildConfirmOff(const bloom::Look& look, const bloom::Tones& tones) {
     std::wstring id = g_panel->offId, name;
     for (auto& m : g_mons)
         if (m.id == id) name = m.name;
-    auto page = VStack(0);
-    auto ask = PanelOf({OptionRow(
-        Glyph(kGlyphPower, 14, c.muted), T(L"정말 끄시겠어요?", L"Turn off now?"),
-        id.empty() ? T(L"모든 모니터 화면을 끕니다. 마우스나 키보드를 쓰면 다시 켜집니다.",
-                       L"Turns off all monitor screens. Move the mouse or press a key to wake them.")
+    auto page = ui::VStack(16);
+    auto ask = ui::VStack(6);
+    ask.Children().Append(ui::Text(T(L"정말 끌까요?", L"Turn off now?"), look.type.name));
+    ask.Children().Append(ui::Wrapped(
+        id.empty() ? std::wstring(T(L"모든 모니터 화면을 끕니다. 마우스나 키보드를 쓰면 다시 켜집니다.",
+                                    L"Turns off all monitor screens. Move the mouse or press a key to wake them."))
         : g_korean ? Format(L"%s 화면을 끕니다. 모니터의 전원 버튼으로 다시 켭니다.", name.c_str())
                    : Format(L"Turns off %s. Use the monitor's power button to turn it back on.", name.c_str()),
-        {})});
-    if (!c.dew) ask.Margin({0, 8, 0, 0});
+        look.type.note.size, look.dim));
     page.Children().Append(ask);
-    auto buttons = HStack(8);
+    auto buttons = ui::HStack(8);
     buttons.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    buttons.Margin(c.dew ? wux::Thickness{0, 8, 6, 6} : wux::Thickness{0, 12, 0, 0});
-    buttons.Children().Append(MakeButton(Kind::kGhost, nullptr, T(L"취소", L"Cancel"), false, [] {
-                                  ShowPage(Page::kMain);
-                              }).root);
-    buttons.Children().Append(MakeButton(Kind::kSolid, kGlyphPower, T(L"끄기", L"Turn off"), false, [id] {
-                                  if (!id.empty()) {
-                                      QueueWrite(id, What::kPower, 0);
-                                      ShowPage(Page::kMain);
-                                      return;
-                                  }
-                                  ClosePanel();
-                                  if (HWND w = g_workerWnd) PostMessageW(w, kMsgScreenOff, 0, 0);
-                              }).root);
+    auto button = [&](ui::Kind kind, PCWSTR label, std::function<void()> action) {
+        buttons.Children().Append(
+            ui::MakeButton(g_keep, look, tones, kind, L"", label, std::move(action), look.size.main).root);
+    };
+    button(ui::Kind::kPlain, T(L"취소", L"Cancel"), [] { LeavePage(); });
+    button(ui::Kind::kMain, T(L"끄기", L"Turn off"), [id] {
+        if (!id.empty()) {
+            QueueWrite(id, What::kPower, 0);
+            ShowPage(Page::kMain);
+            return;
+        }
+        ClosePanel();
+#ifdef BLOOM_WIDGET
+        if (HWND w = g_workerWnd) {
+            bloom::widget::screenOffRequested = true;
+            if (!PostMessageW(w, kMsgScreenOff, 0, 0)) bloom::widget::screenOffRequested = false;
+        }
+#else
+        if (HWND w = g_workerWnd) PostMessageW(w, kMsgScreenOff, 0, 0);
+#endif
+    });
     page.Children().Append(buttons);
-    return page;
+    return ui::Groups(look, {{.content = page}});
+}
+
+// ---- the head and the frame -------------------------------------------------------------
+
+// The title with 모두 함께, 화면 끄기 and 설정, or a way back and the page's name.
+wux::UIElement BuildHead(const bloom::Look& look, const bloom::Tones& tones, Page page) {
+    if (page == Page::kMain) {
+        auto icon = ui::Glyph(kGlyphSun, look.size.headIcon, look.text);
+        auto link = ui::ToggleKey(g_keep, look, kGlyphLink, T(L"모두 함께", L"Link all"), g_prefs.link, [](bool on) {
+            g_prefs.link = on;
+            SavePrefs();
+        });
+        auto off = ui::IconButton(g_keep, look, tones, kGlyphPower, T(L"화면 끄기", L"Turn Off Display"),
+                                  [] { ConfirmOff(L""); });
+        auto settings = ui::IconButton(g_keep, look, tones, kGlyphSettings, T(L"설정", L"Settings"),
+                                       [] { ShowPage(Page::kSettings); });
+        return ui::Head(look, ui::Seat(look, icon), T(L"모니터 밝기", L"Brightness"),
+                        {ui::HeadButtons(look, {link, off.root, settings.root})});
+    }
+    auto back = ui::BackButton(g_keep, look, tones, T(L"뒤로", L"Back"), [] { LeavePage(); });
+    const Mon* m = Find(page == Page::kMonitor ? g_panel->moreId : g_panel->offId);
+    return ui::Head(look, back,
+                    page == Page::kSettings       ? T(L"밝기 설정", L"Brightness Settings")
+                    : page == Page::kMonitor && m ? m->name
+                    : g_panel->offId.empty()      ? T(L"화면 끄기", L"Turn Off Display")
+                                                  : T(L"이 모니터 끄기", L"Turn off this monitor"),
+                    {});
 }
 
 void ShowPage(Page page) {
     if (!g_panel) return;
     auto& p = *g_panel;
-    g_c = p.c;
+    const bloom::Look& look = LookOf(p.dark);
+    const bloom::Tones& tones = g_tones[p.dark];
+    constexpr double kSettingsRoom = 520;
+    // a monitor may have gone while its page was open
+    const Mon* more = Find(p.moreId);
+    if (page == Page::kMonitor && !(more && more->ok)) page = Page::kMain;
     p.page = page;
-    ReleaseHandlers();
-    wux::UIElement content = page == Page::kMain       ? BuildMain()
-                             : page == Page::kSettings ? BuildSettings()
-                                                       : BuildConfirmOff();
-    p.headHost.Child(BuildHead(page));
-    p.pageHost.Child(content);
-}
-
-// A popup window draws the desktop behind it only once DWM lets it.
-void AllowHostBackdrop() {
-    bloom::EachPopupWindow([](HWND window) {
-        BOOL allow = TRUE;
-        DwmSetWindowAttribute(window, 17 /* DWMWA_USE_HOSTBACKDROPBRUSH */, &allow, sizeof(allow));
+    p.stale = false;
+    double room = ui::PageRoom(look, p.room);
+    if (page == Page::kSettings) room = std::min(room, kSettingsRoom);
+    ui::Repage(p.bubble, [&] {
+        ReleaseHandlers();
+        auto content = page == Page::kMain       ? BuildMain(look, tones)
+                       : page == Page::kMonitor  ? BuildMonitor(look, tones)
+                       : page == Page::kSettings ? BuildSettings(look, tones)
+                                                 : BuildConfirmOff(look, tones);
+        p.headHost.Child(BuildHead(look, tones, page));
+        p.pageHost.Child(ui::FitRoom(look, content, InnerWidth(look), room));
+        p.bubble.Width(ui::BubbleWidth(look.size.window));
+        ui::FitBubble(look, g_look.glass, p.bubble);
     });
 }
 
-// The flyout's own presenter shows nothing: the bubble inside draws the glass. Its shadow
-// stays off in both styles: the flyout's own is far shallower than Bloom's 이슬 windows cast,
-// and every showing of a flyout that casts one leaves handles of the compositor behind in the
-// process. 이슬's shadows are DewShade's.
-wux::Style BarePresenter(const Palette& c) {
-    double corner = c.dew ? kDewWindow + 1 : 0;
-    wux::Style style{winrt::xaml_typename<wuxc::FlyoutPresenter>()};
-    auto setters = style.Setters();
-    auto set = [&](const wux::DependencyProperty& property, const wf::IInspectable& value) {
-        setters.Append(wux::Setter(property, value));
-    };
-    set(wuxc::Control::PaddingProperty(), XamlBox(wux::Thickness{}));
-    set(wuxc::Control::BackgroundProperty(), Brush(0));
-    set(wuxc::Control::BorderThicknessProperty(), XamlBox(wux::Thickness{}));
-    set(wuxc::Control::CornerRadiusProperty(), XamlBox(wux::CornerRadius{corner, corner, corner, corner}));
-    set(wuxc::FlyoutPresenter::IsDefaultShadowEnabledProperty(), box_value(false));
-    set(wux::FrameworkElement::MinWidthProperty(), box_value(0.0));
-    set(wux::FrameworkElement::MinHeightProperty(), box_value(0.0));
-    set(wux::FrameworkElement::MaxWidthProperty(), box_value(10000.0));
-    set(wux::FrameworkElement::MaxHeightProperty(), box_value(10000.0));
-    return style;
-}
-
-// 이슬's window: a dark line round it, then the frost with a light just inside its edge,
-// bright along the top; what it holds sits kDewGap in from that edge.
-wuxc::Border DewBubble(const Palette& c, const wux::UIElement& content) {
-    const DewInk& d = *c.dew;
-    auto glass = Box(kDewWindow, 0);
-    glass.Background(GlassBrush(c));
-    glass.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
-    glass.BorderThickness({1, 1, 1, 1});
-    glass.BorderBrush(Downward({{0, d.rimTop}, {0.35, d.rimMid}, {1, d.rimEnd}}));
-    glass.Padding({kDewGap - 1, kDewGap - 1, kDewGap - 1, kDewGap - 1});
-    glass.Child(content);
-    auto edge = Box(kDewWindow + 1, 0);
-    edge.Width(kWidth);
-    edge.BorderThickness({1, 1, 1, 1});
-    edge.BorderBrush(Brush(d.edge));
-    edge.Child(glass);
-    return edge;
-}
-
-// The window's frame in the open window's palette: the glass, and in it the places of the
-// head and of the page. It is the flyout's content.
-void BuildBubble() {
+// The window for the state in g_panel, with its first page. It is the flyout's content.
+void BuildPanel(Page page) {
     auto& p = *g_panel;
-    const Palette& c = *p.c;
-    auto frame = VStack(0);
+    auto frame = ui::VStack(0);
     p.headHost = wuxc::Border();
     p.pageHost = wuxc::Border();
     frame.Children().Append(p.headHost);
     frame.Children().Append(p.pageHost);
-    if (c.dew) {
-        p.bubble = DewBubble(c, frame);
-    } else {
-        // Width 348, padding 10, radius 12, a w8 edge.
-        p.bubble = wuxc::Border();
-        p.bubble.Width(kWidth);
-        p.bubble.Padding({10, 10, 10, 10});
-        p.bubble.CornerRadius({12, 12, 12, 12});
-        p.bubble.Background(GlassBrush(c));
-        p.bubble.BorderThickness({1, 1, 1, 1});
-        p.bubble.BorderBrush(Brush(Ink(c, 8)));
-        p.bubble.Child(frame);
-    }
-    p.bubble.RequestedTheme(IsLight(c) ? wux::ElementTheme::Light : wux::ElementTheme::Dark);
-}
-
-// The flyout has opened: its popup window may draw the desktop behind it, and 이슬's shadows
-// are laid around that window.
-void PanelOpened() {
-    AllowHostBackdrop();
-    if (g_panel && g_panel->c->dew) {
-        const DewInk& d = *g_panel->c->dew;
-        g_panel->shade.Show(g_panel->bubble, g_panel->taskbar, {d.castWide, d.castFoot}, ShadeMoved, g_queue);
-    }
+    const bloom::Look& look = LookOf(p.dark);
+    p.bubble = ui::Bubble(look, g_look.glass, look.size.window, frame);
+    ShowPage(page);
 }
 
 void ClosePanel() {
@@ -3665,12 +2931,33 @@ void ClosePanel() {
     }
 }
 
-// Bloom's accent may have changed: the widgets and an open window are drawn again with it
-// (the window's brushes are made when its page is built, so the page is built again).
+// The tray level follows the accent even while the window is closed.
 void RefreshAccentLook() {
     if (!RefreshAccent()) return;
     PaintWidgets(true);
-    if (g_panel && !g_recording) ShowPage(g_panel->page);
+    if (!g_recording) RebuildPage();
+}
+
+// With the theme "system" the widgets and an open window go with Windows' theme as it changes. A
+// window in use by a drag or by a hotkey being pressed waits for a later look.
+void FollowTheme() {
+    PaintWidgets();
+    if (!g_panel || g_recording || Dragging()) return;
+    auto& p = *g_panel;
+    auto w = std::ranges::find_if(g_widgets, [&](auto& w) { return w->taskbar == p.taskbar; });
+    if (w == g_widgets.end() || DarkOn((*w)->root) == p.dark) return;
+    p.dark = !p.dark;
+    // The bubble stays, as the flyout shows it and the shadows go by it: it takes what is in a new one.
+    auto shown = p.bubble;
+    BuildPanel(p.page);
+    auto fresh = std::exchange(p.bubble, shown);
+    auto glass = fresh.Child();
+    fresh.Child(nullptr);
+    shown.Child(glass);
+    shown.RequestedTheme(fresh.RequestedTheme());
+    shown.Width(fresh.Width());
+    p.shade.ink = ui::ShadowInk(LookOf(p.dark));
+    p.shade.drawn = {};  // the tick's Follow lays them again
 }
 
 void TogglePanel(Widget& w) {
@@ -3680,21 +2967,23 @@ void TogglePanel(Widget& w) {
     }
     if (GetTickCount64() - g_panelClosedAt < 300) return;  // the press that just closed it
     RefreshAccentLook();
-    CloseOtherFlyouts();
+    ui::FlyoutRule{.window = g_flyoutWnd}.CloseOthers();
     HoldTaskbar(w.taskbar);
     g_panel = std::make_unique<PanelState>();
     auto& p = *g_panel;
     p.taskbar = w.taskbar;
-    p.c = &PaletteFor(w.root);
-    g_c = p.c;
-    BuildBubble();
-
-    p.flyout = wuxc::Flyout();
-    p.flyout.FlyoutPresenterStyle(BarePresenter(*p.c));
-    p.flyout.Content(p.bubble);
-    p.flyout.ShouldConstrainToRootBounds(false);
-    p.flyout.ShowMode(wuxc::Primitives::FlyoutShowMode::Standard);
-    p.opened = p.flyout.Opened(winrt::auto_revoke, [](auto&&, auto&&) { PanelOpened(); });
+    p.dark = DarkOn(w.root);
+    auto bar = LookAtTaskbar(w.taskbar);
+    p.room = ui::FlyoutRoom(w.root, bar.monitor, bar.work, bar.bar, TaskbarSide(bar) != 0);
+    BuildPanel(Page::kMain);
+    p.flyout = ui::BareFlyout(p.bubble);
+    p.opened = p.flyout.Opened(winrt::auto_revoke, [](auto&&, auto&&) {
+        ui::AllowHostBackdrop();
+        if (!g_panel) return;
+        const bloom::Look& look = LookOf(g_panel->dark);
+        g_panel->shade.Show(g_panel->bubble, g_panel->taskbar, ui::ShadowInk(look), ShadeMoved, g_thread.Queue(),
+                            ui::ShadowForm(look));
+    });
     // The shadows go as the window starts to: Closed comes only once it has faded out.
     p.closing = p.flyout.Closing(winrt::auto_revoke, [](wf::IInspectable const& sender, auto&&) {
         if (g_panel && g_panel->flyout == sender.try_as<wuxc::Flyout>()) g_panel->shade.Drop();
@@ -3711,8 +3000,8 @@ void TogglePanel(Widget& w) {
             ReleaseHandlers();
         }
     });
-    ShowPage(Page::kMain);
-    ShowFlyout(w, p.flyout);
+    const bloom::Look& look = LookOf(p.dark);
+    ShowFlyout(w, p.flyout, ui::BubbleWidth(look.size.window));
     // The list and the numbers as the monitors have them now.
     if (!g_scanned || GetTickCount64() - g_scannedAt >= kFreshScanMs) RequestScan();
 }
@@ -3721,9 +3010,9 @@ void TogglePanel(Widget& w) {
 // Monitors arriving from the worker; the tick that keeps the widget in place
 // ============================================================================
 
-void PollPrefs();  // below, with the watch on prefs.json
+void PollPrefs();
 
-void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
+void OnMonitors(std::vector<MonView> list, uint64_t written) {
     std::vector<Mon> next;
     for (auto& v : list) {
         Mon m;
@@ -3735,11 +3024,14 @@ void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
         m.hw = v.hw;
         m.contrast = v.contrast;
         auto old = std::ranges::find_if(g_mons, [&](auto& o) { return o.id == v.id; });
-        // A change made here after the read started is newer than what was read.
-        if (old != g_mons.end() && old->changedAt > readAt) {
+        // A change the monitor had not been given when the scan began is newer than what was read.
+        if (old != g_mons.end() && old->valueWrite > written) {
             m.hw = old->hw;
+            m.valueWrite = old->valueWrite;
+        }
+        if (old != g_mons.end() && old->contrastWrite > written) {
             m.contrast = old->contrast;
-            m.changedAt = old->changedAt;
+            m.contrastWrite = old->contrastWrite;
         }
         m.value = FromHw(m, m.hw);
         next.push_back(std::move(m));
@@ -3756,35 +3048,36 @@ void OnMonitors(std::vector<MonView> list, uint64_t readAt) {
     } catch (...) {
         Wh_Log(L"prefs.json reread failed: %08X", winrt::to_hresult());
     }
-    bool named = false;
-    for (auto& m : g_mons) {
-        auto it = g_prefs.monitors.find(m.id);
-        if (it != g_prefs.monitors.end() && it->second.name == m.name) continue;
-        EditPref(m.id).name = m.name;
-        named = true;
+    // Not while the file is there but was not read: what is in memory would go over settings not
+    // read yet. A scan after it was read records the names.
+    if (g_prefsRead || IsMissing(PrefsPath())) {
+        bool named = false;
+        for (auto& m : g_mons) {
+            auto it = g_prefs.monitors.find(m.id);
+            if (it != g_prefs.monitors.end() && it->second.name == m.name) continue;
+            EditPref(m.id).name = m.name;
+            named = true;
+        }
+        if (named) SavePrefs();
     }
-    // Not while a read is owed (the file is there but could not be read just now): what is in
-    // memory would go over settings not read yet. Once it is read, a later scan records the names.
-    FILETIME onDisk;
-    bool owed = PrefsStamp(onDisk) && !g_prefsStamp.dwLowDateTime && !g_prefsStamp.dwHighDateTime;
-    if (named && !owed) SavePrefs();
     Wh_Log(L"%d monitors", int(g_mons.size()));
-    BackFromDim(readAt);
+    BackFromDim(written);
     if (g_noDim && AnythingToDim()) g_noDim = false;  // a monitor came, or was turned up
     DimAfterRead();
     PaintWidgets(true);
-    RefreshMain();
+    RefreshMain(true);
 }
 
-winrt::Windows::System::DispatcherQueueTimer g_timer{nullptr}, g_prefsTimer{nullptr};
-winrt::Windows::System::DispatcherQueueTimer::Tick_revoker g_timerTick, g_idleTick, g_prefsTick;
+winrt::Windows::System::DispatcherQueueTimer g_timer{nullptr};
+winrt::Windows::System::DispatcherQueueTimer::Tick_revoker g_timerTick, g_idleTick;
 
-// The accent is looked at here, on the tick that already runs, and when the window opens;
-// a look at an unchanged settings.json is one file-time read.
+// The widget uses the theme's ink, not the accent. TogglePanel reads the latter before opening.
 void Tick() {
     if (g_unloading) return;
+    bloom::tray::CheckPrefs(PollPrefs);
     RefreshAccentLook();
     PlaceWidgets();
+    FollowTheme();
     if (g_panel) g_panel->shade.Follow();
 }
 
@@ -3799,127 +3092,36 @@ void PollPrefs() {
     if (!g_recording) RegisterKeys();
     SetIdleInterval();
     PaintWidgets(true);
-    if (g_panel && !g_recording) ShowPage(g_panel->page);
-}
-
-// ---- watching prefs.json --------------------------------------------------------
-// prefs.json is looked at when the data folder tells of a change in it, not each second: a
-// thread of its own waits on the folder and posts PollPrefs to the taskbar thread, which
-// goes by the file's time as before. g_prefsTimer stays as a slow second look, for a folder
-// that cannot be watched and a change the watch did not tell of.
-
-HANDLE g_watchThread, g_watchStop;  // the thread, and the event that ends it
-std::atomic<bool> g_prefsPosted;    // a PollPrefs is on its way to the taskbar thread
-
-// A write comes as several changes (a temporary file, then its rename): the file is read
-// once the folder has been quiet this long, or has not been for kWatchBusyMs. Without the
-// folder there is nothing to wait on, so it is looked for again every kWatchRetryMs, which
-// finds a new one as soon as the look each second did.
-constexpr DWORD kWatchSettleMs = 250, kWatchBusyMs = 2000, kWatchRetryMs = 1000;
-constexpr auto kPrefsFallback = std::chrono::seconds(60);
-
-void PostPollPrefs() {
-    if (g_prefsPosted.exchange(true)) return;
-    bool posted = Post([] {
-        g_prefsPosted = false;
-        PollPrefs();
-    });
-    if (!posted) g_prefsPosted = false;
-}
-
-DWORD WINAPI WatchMain(void*) {
-    const std::wstring dir = DataDir();
-    HANDLE change = INVALID_HANDLE_VALUE;
-    for (;;) {
-        if (change == INVALID_HANDLE_VALUE) {
-            change = FindFirstChangeNotificationW(
-                dir.c_str(), FALSE,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
-            // What was written before the watch began.
-            if (change != INVALID_HANDLE_VALUE) PostPollPrefs();
-        }
-        bool watching = change != INVALID_HANDLE_VALUE;
-        HANDLE handles[] = {g_watchStop, change};
-        DWORD got = WaitForMultipleObjects(watching ? 2 : 1, handles, FALSE, watching ? INFINITE : kWatchRetryMs);
-        if (got == WAIT_TIMEOUT) continue;  // no folder yet
-        if (got != WAIT_OBJECT_0 + 1) break;  // asked to stop, or the wait failed
-        // The watch is set again before the file is read, so a change made while it is read
-        // tells of itself.
-        bool stop = false;
-        for (uint64_t since = GetTickCount64();;) {
-            if (!FindNextChangeNotification(change)) {
-                FindCloseChangeNotification(change);  // the folder went: look for it again
-                change = INVALID_HANDLE_VALUE;
-                break;
-            }
-            if (GetTickCount64() - since >= kWatchBusyMs) break;
-            if (WaitForSingleObject(g_watchStop, kWatchSettleMs) != WAIT_TIMEOUT) {
-                stop = true;
-                break;
-            }
-            if (WaitForSingleObject(change, 0) != WAIT_OBJECT_0) break;  // quiet since
-        }
-        if (stop) break;
-        PostPollPrefs();
-    }
-    if (change != INVALID_HANDLE_VALUE) FindCloseChangeNotification(change);
-    return 0;
-}
-
-// On the taskbar thread, once it can be posted to. False when nothing watches: the file is
-// then looked at each second, as it was before there was a watch.
-bool StartWatch() {
-    if (g_watchThread) return true;
-    g_watchStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (g_watchStop) g_watchThread = CreateThread(nullptr, 0, WatchMain, nullptr, 0, nullptr);
-    if (!g_watchThread) Wh_Log(L"prefs.json not watched: %u", GetLastError());
-    return g_watchThread != nullptr;
-}
-
-// Before the mod's code goes: the thread only ever waits, so it ends at once.
-void StopWatch() {
-    if (g_watchThread) {
-        SetEvent(g_watchStop);
-        if (WaitForSingleObject(g_watchThread, 5000) == WAIT_TIMEOUT) Wh_Log(L"prefs watch still busy");
-        CloseHandle(g_watchThread);
-        g_watchThread = nullptr;
-    }
-    if (g_watchStop) {
-        CloseHandle(g_watchStop);
-        g_watchStop = nullptr;
-    }
+    if (!g_recording) RebuildPage();
 }
 
 void Start() {
-    g_queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
-    if (!g_queue) {
+    if (!g_thread.Take()) {
         Wh_Log(L"no dispatcher queue on the taskbar thread");
         return;
     }
+    auto queue = g_thread.Queue();
     LoadPrefs();
     LoadDim();
     g_look = ReadLook();
+    MixTones();
     RefreshAccent();
     CreateFlyoutWindow();
     PlaceWidgets();
-    g_timer = g_queue.CreateTimer();
+    g_timer = queue.CreateTimer();
     g_timer.Interval(std::chrono::seconds(5));
     g_timerTick = g_timer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { Tick(); });
     g_timer.Start();
-    g_idleTimer = g_queue.CreateTimer();
+    g_idleTimer = queue.CreateTimer();
     g_idleTick = g_idleTimer.Tick(winrt::auto_revoke, [](auto&&, auto&&) {
         if (!g_unloading) IdleTick();
     });
     SetIdleInterval();
-    g_prefsTimer = g_queue.CreateTimer();
-    g_prefsTimer.Interval(StartWatch() ? kPrefsFallback : std::chrono::seconds(1));
-    g_prefsTick = g_prefsTimer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { PollPrefs(); });
-    g_prefsTimer.Start();
 }
 
 void Stop() {
-    for (auto* tick : {&g_timerTick, &g_idleTick, &g_prefsTick}) tick->revoke();
-    for (auto* timer : {&g_timer, &g_idleTimer, &g_prefsTimer}) {
+    for (auto* tick : {&g_timerTick, &g_idleTick}) tick->revoke();
+    for (auto* timer : {&g_timer, &g_idleTimer}) {
         if (*timer) {
             timer->Stop();
             *timer = nullptr;
@@ -3929,11 +3131,11 @@ void Stop() {
     for (auto& w : g_widgets) DropWidget(*w);
     g_widgets.clear();
     DestroyFlyoutWindow();
-    g_queue = nullptr;
 }
 
 }  // namespace
 
+#ifndef BLOOM_WIDGET
 BOOL Wh_ModInit() {
     Wh_Log(L">");
     if (!HookTaskbarDll()) {
@@ -3945,7 +3147,7 @@ BOOL Wh_ModInit() {
 
 void Wh_ModAfterInit() {
     Wh_Log(L">");
-    RunOn(PrimaryTaskbar(), Start);
+    bloom::tray::StartOn<Start>(PrimaryTaskbar());
     StartWorker();
 }
 
@@ -3954,38 +3156,47 @@ void Wh_ModBeforeUninit() {
     // Monitors dimmed while idle go back to their levels before anything stops: no load may
     // follow, and one that does only finishes from dim.json what did not get through here. The
     // writes run before g_unloading is set, which makes the worker skip them; a monitor slow on
-    // DDC/CI gets a bounded wait.
-    bool wasDimmed = false;
-    RunOn(PrimaryTaskbar(), [&wasDimmed] {
-        wasDimmed = g_dimmed;
-        Undim();
-    });
-    if (wasDimmed) {
+    // DDC/CI gets a bounded wait. The taskbar thread is asked by its queue, which it has also while
+    // Explorer makes its taskbar anew and there is no window to send to.
+    struct Back {
+        winrt::handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        std::atomic<bool> wasDimmed = false;
+    };
+    auto back = std::make_shared<Back>();
+    if (back->done && g_thread.Post([back] {
+            back->wasDimmed = g_dimmed;
+            Undim();
+            SetEvent(back->done.get());
+        }))
+        WaitForSingleObject(back->done.get(), 2000);
+    if (back->wasDimmed) {
         HWND worker = g_workerWnd;
         DWORD_PTR result = 0;
         if (!worker || !SendMessageTimeoutW(worker, kMsgWrite, 0, 0, SMTO_NORMAL | SMTO_ABORTIFHUNG, 2500, &result))
             Wh_Log(L"dimmed monitors not restored before unloading");
     }
     g_unloading = true;
-    StopWatch();  // before Stop lets the queue it posts to go
-    RunOn(PrimaryTaskbar(), Stop);
-    if (g_subclassed) {
-        WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_subclassed, TaskbarSubclass);
-        g_subclassed = nullptr;
-    }
+    g_thread.Finish(Stop);
 }
 
 void Wh_ModUninit() {
     Wh_Log(L">");
     StopWorker();
-    for (int i = 0; g_pending > 0 && i < 100; i++) Sleep(10);
+    g_thread.Drain(3000);
 }
+
+void Bloom_PrefsChanged() {
+    bloom::tray::PostPrefs(g_thread, PollPrefs);
+}
+#endif
 
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     *bReload = FALSE;
-    Look look = ReadLook();
-    RunOn(PrimaryTaskbar(), [look] {
+    Appearance look = ReadLook();
+    g_thread.Post([look] {
+        bool restyled = look.style != g_look.style || look.glass != g_look.glass;
         g_look = look;
+        if (restyled) MixTones();
         PaintWidgets(true);
         ClosePanel();  // the window opens again in the new look
     });
