@@ -12,7 +12,7 @@ An add-on for the [Bloom](https://github.com/hyeon1035298/Bloom) launcher that p
 - Dim when idle: after a set time without input the monitors go to a set brightness and come back on the next input. Nothing dims while a program keeps the screen on, such as a video player
 - DDC/CI contrast and turning one monitor off, and a button that turns every screen off until the mouse moves
 
-On [PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)'s standalone taskbar, the icon sits next to the clock. On the Windows taskbar and in PillTaskbar's compatibility mode, it appears in the notification area. If Windows hides it, drag it out of hidden icons next to the clock. PillTaskbar does not need to be on. With the Memory Clean and Coffee add-ons enabled too, the icons sit side by side next to the clock on the standalone taskbar, and only one window opens at a time.
+On [PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)'s standalone taskbar, the icon sits next to the clock. On the Windows taskbar and in PillTaskbar compatibility mode, the icon appears in the notification area beside the clock on its own. If you move it into hidden icons, it stays hidden even after an update. PillTaskbar does not need to be on. With the Memory Clean and Coffee add-ons enabled too, the icons sit side by side next to the clock on the standalone taskbar, and only one window opens at a time.
 
 ## How it works
 
